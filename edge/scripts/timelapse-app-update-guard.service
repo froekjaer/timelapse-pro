@@ -1,0 +1,21 @@
+[Unit]
+Description=TimeLapse Pro — persistent app-update rollback guard
+# Runs at every boot. With no pending-update marker it exits immediately;
+# after power loss/reboot during an app update it re-runs the trusted
+# guard copy from the recovery directory (the transient systemd-run guard
+# does not survive reboot). Independent of timelapse-edge.service so a
+# broken candidate cannot block its own rollback.
+After=local-fs.target
+# NOTE: no Before=timelapse-edge.service -- the candidate agent must be
+# able to start and confirm health while the guard waits.
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/opt/timelapse/edge/scripts/app-update-guard.sh
+TimeoutStartSec=1200
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -198,10 +198,12 @@ class EdgeDatabase:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_capture_slots_scheduled ON capture_slots(scheduled_at)")
-        conn.execute(
-            "UPDATE captures SET uploaded_secondary=1 "
-            "WHERE uploaded_primary=1 AND uploaded_secondary=0"
-        )
+        # NOTE (2026-12-13 GO review, fund 1): uploaded_secondary is the
+        # customer-SFTP delivery flag. It must only be set after a verified
+        # SFTP receipt -- never as a startup/migration side effect. A
+        # previous unconditional UPDATE here marked every primary-uploaded
+        # capture as SFTP-delivered on each agent start, after which local
+        # retention could delete the only copy. Do not reintroduce it.
         if current_version < DB_VERSION:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_version VALUES (?, ?)",
