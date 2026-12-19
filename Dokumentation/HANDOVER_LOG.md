@@ -3975,3 +3975,13 @@ person vide".
 - **Supply-chain evidens:** Det signerede flash-image-manifest indeholder nu `hardware_configuration.boot_overlays`, så I2C0 ikke kun er skjult buildadfærd men kan auditeres på artifactet.
 - **Tests:** 78/78 relevante tests bestod (`edge_image_build_contract`, `per_target_deployment`, `wp4_provisioning_contract`, `orangepi_a733_identity`). Den faktiske shell-blok er testet idempotent mod en rigtig midlertidig `orangepiEnv.txt`: eksisterende `uart3` blev bevaret, `i2c0` blev tilføjet én gang, og anden kørsel ændrede ikke filen. Usikre overlay-navne afvises.
 - **Statusændring:** Det tidligere åbne punkt om manuel I2C0-only installation er lukket i kode. Et fremtidigt fuldt Orange Pi 4 Pro flash-image-build og fysisk first-boot-test er fortsat den normale image-release-gate, ikke en forudsætning for den allerede aktive Edge.
+
+## 2026-12-19 — Orange Pi 4 Pro A733 kabelstandard dokumenteret
+
+- Servicetekniker-manualen er opdateret til v2.1 med en normativ 40-pin kabelplan for Orange Pi 4 Pro (Allwinner A733).
+- Fastlagt fysisk pinout: INA219 på pin 1/3/5/9, relækort på pin 2/6/7/11, ESP32 management-UART på pin 8/10/14.
+- Farvekode dokumenteret: rød=forsyning, sort=GND, grøn=SDA, gul=SCL, blå=kamera-relæ, orange=modem-relæ, lilla=UART TX→ESP32 RX, turkis=UART RX←ESP32 TX.
+- Relæstik: IN1=kamera, IN2=modem, IN3 reserveret til ESP32 power-cycle, IN4 reserve.
+- Autoritativ Orange Pi A733-manual bekræfter pin 7 = PL4/GPIO356, pin 11 = PL9/GPIO361, I2C0 på pin 3/5 og UART7 på pin 8/10. GPIO-logik er 3,3 V.
+- Pin 11 har alternativfunktion UART8-RX og må derfor ikke konfigureres som UART8, når den bruges til modem-relæet.
+- ESP32 anvender hardware-UART til Orange Pi; ingen USB-data. USB kan bruges som separat strømforsyning.
