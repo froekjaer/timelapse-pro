@@ -1,7 +1,7 @@
 # TimeLapse Pro — Servicetekniker Manual
 
-**Version:** 2.0
-**Dato:** 12. juli 2026
+**Version:** 2.1
+**Dato:** 19. december 2026
 **Målgruppe:** Serviceteknikere der installerer og vedligeholder TimeLapse Pro enheder
 
 ---
@@ -48,6 +48,122 @@
 │    PoE / DC In                                   │
 └─────────────────────────────────────────────────────┘
 ```
+
+### Orange Pi 4 Pro (A733) — 40-pin kabling
+
+Denne sektion er den normative kabelplan for TimeLapse Pro Edge på **Orange Pi 4 Pro med Allwinner A733**. Brug altid de **fysiske pinnumre** på 40-pin headeren ved montage og kabelmærkning.
+
+> **Vigtigt:** Orange Pi 4 Pro A733 anvender 3,3 V GPIO-logik. Relæmodulet er active-low i TimeLapse Pro: LOW = relæ aktiveret. I2C0 og UART7 skal være aktiveret i Linux før de kan anvendes.
+
+#### Samlet pin- og farveplan
+
+| Fysisk pin | Orange Pi signal | GPIO / bus | Kabelfarve | Funktion / destination |
+|-----------:|------------------|------------|------------|------------------------|
+| 1 | 3,3 V | — | Rød | INA219 VCC |
+| 2 | 5 V | — | Rød | Relækort VCC |
+| 3 | SDA | I2C0 / PB3 | Grøn | INA219 SDA |
+| 5 | SCL | I2C0 / PB2 | Gul | INA219 SCL |
+| 6 | GND | — | Sort | Relækort GND |
+| 7 | GPIO | PL4 / GPIO356 | Blå | Relækort IN1 — kamera |
+| 8 | TX | UART7-TX / PL6 | Lilla | ESP32 RX |
+| 9 | GND | — | Sort | INA219 GND |
+| 10 | RX | UART7-RX / PL7 | Turkis/cyan | ESP32 TX |
+| 11 | GPIO | PL9 / GPIO361 | Orange | Relækort IN2 — modem |
+| 14 | GND | — | Sort | ESP32 GND |
+
+Pin 11 har også alternativfunktionen UART8-RX. **UART8 må derfor ikke aktiveres på pin 11**, når pinnen anvendes til modemrelæet.
+
+#### Relækort — 6-polet styrestik
+
+Relækortets styrestik er mærket:
+
+```text
+GND | IN1 | IN2 | IN3 | IN4 | VCC
+```
+
+Kabling:
+
+| Relækort | Farve | Tilslutning |
+|----------|-------|-------------|
+| GND | Sort | Orange Pi pin 6 |
+| IN1 | Blå | Orange Pi pin 7 / GPIO356 — kamera |
+| IN2 | Orange | Orange Pi pin 11 / GPIO361 — modem |
+| IN3 | Hvid | ESP32 management — Orange Pi power-cycle, når funktionen installeres |
+| IN4 | Grå | Reserve |
+| VCC | Rød | Orange Pi pin 2 / 5 V |
+
+IN3 og IN4 skal ikke forbindes til Orange Pi-headeren. IN3 reserveres til ESP32 management-controlleren; IN4 er reserve.
+
+#### INA219 spændings-/strømmåler
+
+INA219 forbindes til I2C0:
+
+| INA219 | Farve | Orange Pi |
+|--------|-------|-----------|
+| VCC | Rød | pin 1 / 3,3 V |
+| GND | Sort | pin 9 / GND |
+| SDA | Grøn | pin 3 / I2C0 SDA |
+| SCL | Gul | pin 5 / I2C0 SCL |
+
+Strømmålingen foretages på plus-siden gennem shunten:
+
+```text
+Forsyning +  -> VIN+ [ INA219 ] VIN- -> belastning +
+Forsyning -  ------------------------> belastning -
+```
+
+Brug 3,3 V til INA219-logiksiden, så I2C-bussen ikke trækkes over Orange Pi'ens 3,3 V logikniveau.
+
+#### ESP32 management — UART
+
+ESP32 anvendes som separat management-controller. **Der anvendes ikke USB-data mellem Orange Pi og ESP32.** USB må anvendes til separat strømforsyning af ESP32.
+
+| Orange Pi | Farve | ESP32 |
+|-----------|-------|-------|
+| pin 8 / UART7 TX | Lilla | RX |
+| pin 10 / UART7 RX | Turkis/cyan | TX |
+| pin 14 / GND | Sort | GND |
+
+UART krydses således: **Orange Pi TX -> ESP32 RX** og **Orange Pi RX <- ESP32 TX**.
+
+ESP32 skal have en strømforsyning, der forbliver aktiv, når ESP32 senere power-cycler Orange Pi via relæ IN3.
+
+#### 40-pin oversigt for de anvendte lave pinnumre
+
+```text
+          Orange Pi 4 Pro A733
+
+ ulige pins                       lige pins
+------------------------------------------------
+ 1  3.3V  RØD    -> INA VCC       2  5V    RØD    -> Relay VCC
+ 3  SDA   GRØN   -> INA SDA       4  5V           ubrugt
+ 5  SCL   GUL    -> INA SCL       6  GND   SORT   -> Relay GND
+ 7  GPIO  BLÅ    -> Relay IN1     8  TX    LILLA  -> ESP32 RX
+ 9  GND   SORT   -> INA GND      10  RX    TURKIS <- ESP32 TX
+11  GPIO  ORANGE -> Relay IN2    12                ubrugt
+13               ubrugt         14  GND   SORT   -> ESP32 GND
+```
+
+#### Linux-aktivering og kontrol
+
+Aktivér I2C0 og UART7 med:
+
+```bash
+sudo orangepi-config
+```
+
+Vælg **System -> Hardware**, aktivér `i2c0` og `uart7`, gem og genstart.
+
+Efter genstart:
+
+```bash
+ls -l /dev/i2c-0 /dev/ttyS7
+sudo i2cdetect -y -r 0
+gpio readall
+```
+
+En standard INA219 forventes normalt på I2C-adresse `0x40`. TimeLapse Pro anvender fysisk pin 7 / GPIO356 til kamera-relæ og pin 11 / GPIO361 til modem-relæ.
+
 
 ### Installation Trin-for-Trin
 
@@ -649,5 +765,5 @@ Opdateret dokumentation findes altid på:
 
 ---
 
-**Manual version:** 2.0
-**Sidst opdateret:** 12. juli 2026
+**Manual version:** 2.1
+**Sidst opdateret:** 19. december 2026
