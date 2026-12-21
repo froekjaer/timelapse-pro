@@ -24,6 +24,15 @@ i sektionen) og er ikke længere et åbent spor. Base/head-SHA'er er hentet fris
 2026-09-13T10:58Z; #214's SHA er opdateret efter rebase 2026-09-13T~15:10Z. SHA'er ældes med
 tiden — se PR'en for den aktuelt gældende SHA, ikke kun tallet her.
 
+### `claude/docs-readiness-review-20261220` — uafhængigt readiness-review (kun dokumentation)
+
+- **Mandat/session:** Claude, 2026-12-20/21, på Peters review-mandat (read-only) og efterfølgende anmodning om offentliggørelse i repoet.
+- **Formål/scope:** Tilføjer den offentlige, redigerede udgave af reviewet samt handover-entry. Ingen kode-, deployment- eller GRC-ændringer. Den fulde udgave ligger privat på Google Drive (link i HANDOVER_LOG 2026-12-21).
+- **Base/head:** Base `main@2eeadaf`; head se PR.
+- **Overlap/restdisposition:** Reviewet anbefaler reconciliation af `fix/edge-phase1-dataloss-queue` (#327) og `fix/edge-image-integrity-go-2026-12-13` (#328), som konflikter indbyrdes og ikke er registreret her. Dette spor ændrer dem ikke.
+- **Disposition:** Afventer review og merge af Peter eller koordinator. Claude merger ikke.
+- **Blokeringsansvarlig:** Peter.
+
 ### `codex/headend-reboot-alert-integrity` — én planlagt reboot og sandfærdige SIEM-notifikationer
 
 - **Mandat/session:** Codex, 2026-11-11, efter Peters konkrete reboot-relaterede CRITICAL/WARNING-alarmer og tidligere krav om alarmfri, annonceret Headend-reboot.
