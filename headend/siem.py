@@ -205,8 +205,26 @@ def _normalize_event(ev: dict) -> dict:
         r"posix_spawn\(\) failed:\s+2:\s+no such file or directory",
         lowered.strip(),
     )
-    if event_type == "service_crash" and launchd_pre_reboot_noise:
-        event_type = "planned_reboot_launchd_noise"
+    # Same narrow principle for the nightly launchd plist-import warning
+    # whose key name (DrainMessagesAfterFailedInit) contains "FailedInit"
+    # and therefore matched the service_crash keyword rule.  Only this exact
+    # launchd line shape is downgraded; any other unknown plist key, and any
+    # real crash/exit line, keeps its original severity.
+    launchd_plist_key_noise = re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{4}"
+        r"\s+localhost\s+launchd\[1\]:\s+\[[^\]]+:\]\s+"
+        r"unknown key for plist importer "
+        r"\(key: drainmessagesafterfailedinit type: bool\)",
+        lowered.strip(),
+    )
+    if event_type == "service_crash" and (
+        launchd_pre_reboot_noise or launchd_plist_key_noise
+    ):
+        event_type = (
+            "planned_reboot_launchd_noise"
+            if launchd_pre_reboot_noise
+            else "launchd_plist_unknown_key_noise"
+        )
         severity = "info"
         category = "maintenance"
         return {

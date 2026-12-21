@@ -109,3 +109,47 @@ def test_launchd_managed_scripts_do_not_double_append_their_output() -> None:
     ):
         script = (ROOT / relative).read_text(encoding="utf-8")
         assert "tee -a" not in script
+
+
+def test_launchd_plist_unknown_key_noise_is_narrowly_downgraded() -> None:
+    noise = siem._normalize_event({
+        "event_type": "service_crash",
+        "severity": "critical",
+        "raw_message": (
+            "2026-12-21 03:06:34.863469+0100 localhost launchd[1]: "
+            "[com.apple.coreservices.UASharedPasteboardProgressUI:] "
+            "Unknown key for plist importer "
+            "(key: DrainMessagesAfterFailedInit type: bool)"
+        ),
+    })
+    assert noise["event_type"] == "launchd_plist_unknown_key_noise"
+    assert noise["severity"] == "info"
+    assert noise["category"] == "maintenance"
+
+
+def test_launchd_plist_other_unknown_key_remains_critical() -> None:
+    event = siem._normalize_event({
+        "event_type": "service_crash",
+        "severity": "critical",
+        "raw_message": (
+            "2026-12-21 03:06:34.863469+0100 localhost launchd[1]: "
+            "[com.example.agent:] Unknown key for plist importer "
+            "(key: SomeOtherFailedInit type: bool)"
+        ),
+    })
+    assert event["event_type"] == "service_crash"
+    assert event["severity"] == "critical"
+
+
+def test_launchd_plist_fragment_embedded_in_failure_is_not_downgraded() -> None:
+    event = siem._normalize_event({
+        "event_type": "service_crash",
+        "severity": "critical",
+        "raw_message": (
+            "application crashed; launchd[1]: [com.example.agent:] "
+            "Unknown key for plist importer "
+            "(key: DrainMessagesAfterFailedInit type: bool)"
+        ),
+    })
+    assert event["event_type"] == "service_crash"
+    assert event["severity"] == "critical"
