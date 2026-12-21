@@ -57,6 +57,14 @@ TUNNEL_CHECK_INTERVAL_S = 30     # tjek tunnel status hvert 30 sek
 CONNECT_TIMEOUT_S       = 15     # SSH connect timeout
 KEEPALIVE_INTERVAL_S    = 60     # ServerAliveInterval
 KEEPALIVE_COUNT_MAX     = 3      # ServerAliveCountMax
+# Retry delays between full endpoint rounds in _connect().  A planned
+# headend reboot takes the tunnel endpoint down for roughly a minute and
+# can leave a half-open session holding the remote forward port
+# ("remote port forwarding failed for listen port 2201").  Retrying with
+# backoff across that window lets the stale forward expire server-side
+# instead of logging "alle endpoints fejlede" (a SIEM warning) on the
+# first attempt.  Only exhausting every round is an error.
+RECONNECT_RETRY_DELAYS_S = (5, 15, 30, 60)
 
 
 class SshTunnelManager:
@@ -83,6 +91,7 @@ class SshTunnelManager:
         self._stderr_lock = threading.Lock()
         self._stderr_tail = deque(maxlen=20)
         self._stderr_thread: Optional[threading.Thread] = None
+        self._last_connect_error = ""
 
     # ── Public API ─────────────────────────────────────────────────────────
 
@@ -196,6 +205,20 @@ class SshTunnelManager:
     def _api_loss_threshold_s(self) -> int:
         return int(self._tunnel_cfg().get("auto_on_api_loss_threshold_s", 300))
 
+    def _reconnect_retry_delays_s(self) -> tuple:
+        raw = self._tunnel_cfg().get("reconnect_retry_delays_s")
+        if raw is None:
+            return RECONNECT_RETRY_DELAYS_S
+        try:
+            return tuple(max(0, int(d)) for d in raw)
+        except Exception:
+            log.warning("SSH tunnel: ugyldig reconnect_retry_delays_s: %r", raw)
+            return RECONNECT_RETRY_DELAYS_S
+
+    @staticmethod
+    def _is_stale_remote_port_error(text: str) -> bool:
+        return "remote port forwarding failed" in (text or "").lower()
+
     # ── Tunnel management ──────────────────────────────────────────────────
 
     def _loop(self):
@@ -270,13 +293,28 @@ class SshTunnelManager:
             log.error("SSH tunnel: ingen primary endpoint konfigureret")
             return
 
-        success = self._try_connect(endpoint)
-        if not success:
-            fallback = self._fallback_endpoint()
-            if fallback:
-                log.info("SSH tunnel: primary fejlede — prøver fallback")
-                self._using_fallback = True
-                success = self._try_connect(fallback)
+        success = False
+        for attempt, delay in enumerate((0,) + self._reconnect_retry_delays_s()):
+            if delay:
+                stale = self._is_stale_remote_port_error(self._last_connect_error)
+                log.warning(
+                    "SSH tunnel: %s — retry om %ds (forsøg %d)",
+                    "stale remote port-forward på headend"
+                    if stale else "endpoint utilgængeligt (genstartvindue?)",
+                    delay,
+                    attempt + 1,
+                )
+                time.sleep(delay)
+            self._using_fallback = False
+            success = self._try_connect(endpoint)
+            if not success:
+                fallback = self._fallback_endpoint()
+                if fallback:
+                    log.info("SSH tunnel: primary fejlede — prøver fallback")
+                    self._using_fallback = True
+                    success = self._try_connect(fallback)
+            if success:
+                break
 
         if success:
             self._connected = True
@@ -391,16 +429,19 @@ class SshTunnelManager:
             if proc.poll() is not None:
                 self._join_stderr_drain(timeout=1.0)
                 stderr = self._stderr_summary()
-                log.error("SSH tunnel: connect fejlede: %s", stderr[:200])
+                self._last_connect_error = stderr
+                log.warning("SSH tunnel: connect fejlede: %s", stderr[:200])
                 with self._lock:
                     if self._proc is proc:
                         self._proc = None
                 return False
 
+            self._last_connect_error = ""
             return True
 
         except Exception as exc:
-            log.error("SSH tunnel: _try_connect fejl: %s", exc)
+            self._last_connect_error = str(exc)
+            log.warning("SSH tunnel: _try_connect fejl: %s", exc)
             return False
 
     def _disconnect(self):
