@@ -76,6 +76,7 @@ from security               import verify_update_artifact
 from update_lifecycle import (
     cleanup_pending_app_update,
     load_pending_app_update,
+    mark_pending_app_update_awaiting_restart,
     mark_pending_app_update_health_confirmed,
     pending_app_update_path,
     release_receipt_matches_artifact,
@@ -362,6 +363,24 @@ class EdgeAgent:
 
     # ── Public entry points ────────────────────────────────────────────────
 
+    def _write_progress_heartbeat(self) -> None:
+        """Rewrite /run/timelapse/agent-progress each main-loop iteration.
+
+        The independent watchdog restarts an active-but-hung agent when
+        this file goes stale (fund 7); systemd is-active alone cannot
+        distinguish hung from healthy.
+        """
+        try:
+            progress = Path(os.environ.get(
+                "AGENT_PROGRESS_FILE", "/run/timelapse/agent-progress"))
+            progress.parent.mkdir(parents=True, exist_ok=True)
+            tmp = progress.with_name(f".agent-progress.tmp-{os.getpid()}")
+            tmp.write_text(datetime.now(timezone.utc).isoformat() + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, progress)
+        except Exception:
+            pass  # watchdog also covers inactive; never break the loop
+
     def run(self) -> None:
         """Main loop — runs until SIGTERM/SIGINT.
         Checks debug_mode on each iteration and switches to lab loop if enabled.
@@ -370,6 +389,7 @@ class EdgeAgent:
         self._startup()
 
         while self._running:
+            self._write_progress_heartbeat()
             try:
                 # Re-read schedule each iteration
                 self._cfg  = self._cfg_mgr.load()
@@ -2816,6 +2836,8 @@ class EdgeAgent:
             "edge/scripts/gen-bt-cert.sh",
             "edge/scripts/sync-time.sh",
             "edge/scripts/watchdog.sh",
+            "edge/scripts/app-update-guard.sh",
+            "edge/scripts/timelapse-app-update-guard.service",
             "edge/scripts/timelapse_edge_maintenance.sh",
             "edge/scripts/timelapse_system_baseline.py",
             "edge/scripts/timelapse_bt_address.py",
@@ -2874,6 +2896,66 @@ class EdgeAgent:
                     backup_dest.parent.mkdir(parents=True, exist_ok=True)
                     _shutil.copy2(source, backup_dest)
             rollback_ready = True
+
+            # Durable rollback evidence BEFORE any candidate file/unit is
+            # installed (fund 10): power loss mid-install must still leave
+            # a marker + trusted guard that the persistent
+            # timelapse-app-update-guard.service re-runs at boot.
+            guard_managed_units = managed_unit_files if management_changed else ()
+            write_pending_app_update(
+                pending_path,
+                update_id=update_id,
+                artifact=artifact,
+                recovery_dir=recovery_dir,
+                managed_unit_files=guard_managed_units,
+                health_timeout_s=int(
+                    self._cfg.get("updates", {}).get("post_restart_health_timeout_s", 180)
+                ),
+                repo=repo,
+                state="installing",
+            )
+            guard_runner = write_post_restart_guard(recovery_dir)
+            python_runtime = Path("/opt/timelapse/venv/bin/python")
+            if not python_runtime.is_file():
+                raise RuntimeError("edge_python_runtime_missing_for_post_restart_guard")
+            guard_unit = f"timelapse-app-update-guard-{update_id}"
+            guard_result = _sp.run(
+                [
+                    "/usr/bin/systemd-run",
+                    f"--unit={guard_unit}",
+                    "--collect",
+                    "--no-block",
+                    "-p", "NoNewPrivileges=yes",
+                    "-p", "PrivateTmp=yes",
+                    str(python_runtime),
+                    str(guard_runner),
+                    str(pending_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if guard_result.returncode != 0:
+                raise RuntimeError(
+                    f"post_restart_guard_start_failed:{guard_result.stderr[-400:]}"
+                )
+            guard_active = False
+            for _ in range(10):
+                active = _sp.run(
+                    ["systemctl", "is-active", "--quiet", guard_unit],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if active.returncode == 0:
+                    guard_active = True
+                    break
+                time.sleep(0.2)
+            if not guard_active:
+                raise RuntimeError("post_restart_guard_not_active")
+            guard_started = True
 
             self._report_update(update_id, "installing")
             if management_changed:
@@ -3025,61 +3107,8 @@ class EdgeAgent:
             if persisted_receipt != release_receipt:
                 raise RuntimeError("release_receipt_readback_mismatch")
             log.info("App update %d release receipt persisted: %s", update_id, receipt_path)
+            mark_pending_app_update_awaiting_restart(pending_path)
 
-            guard_managed_units = managed_unit_files if management_changed else ()
-            write_pending_app_update(
-                pending_path,
-                update_id=update_id,
-                artifact=artifact,
-                recovery_dir=recovery_dir,
-                managed_unit_files=guard_managed_units,
-                health_timeout_s=int(
-                    self._cfg.get("updates", {}).get("post_restart_health_timeout_s", 180)
-                ),
-                repo=repo,
-            )
-            guard_runner = write_post_restart_guard(recovery_dir)
-            python_runtime = Path("/opt/timelapse/venv/bin/python")
-            if not python_runtime.is_file():
-                raise RuntimeError("edge_python_runtime_missing_for_post_restart_guard")
-            guard_unit = f"timelapse-app-update-guard-{update_id}"
-            guard_result = _sp.run(
-                [
-                    "/usr/bin/systemd-run",
-                    f"--unit={guard_unit}",
-                    "--collect",
-                    "--no-block",
-                    "-p", "NoNewPrivileges=yes",
-                    "-p", "PrivateTmp=yes",
-                    str(python_runtime),
-                    str(guard_runner),
-                    str(pending_path),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if guard_result.returncode != 0:
-                raise RuntimeError(
-                    f"post_restart_guard_start_failed:{guard_result.stderr[-400:]}"
-                )
-            guard_active = False
-            for _ in range(10):
-                active = _sp.run(
-                    ["systemctl", "is-active", "--quiet", guard_unit],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if active.returncode == 0:
-                    guard_active = True
-                    break
-                time.sleep(0.2)
-            if not guard_active:
-                raise RuntimeError("post_restart_guard_not_active")
-            guard_started = True
             self._report_update(update_id, "installing", "awaiting_post_restart_health")
             log.info(
                 "App update %d candidate installeret; separat guard aktiv — genstarter agent før deployed-status",

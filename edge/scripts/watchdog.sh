@@ -11,7 +11,25 @@
 set -euo pipefail
 
 AGENT_SERVICE="timelapse-edge"
-RELAY_GPIO_PIN="${TIMELAPSE_RELAY_PIN:-18}"
+# Relay pin is hardware-specific (Orange Pi 4 Pro: sysfs 356, Raspberry Pi:
+# 18). Never guess 18 on Orange Pi -- that silently disabled camera-relay
+# safety on the documented hardware (fund 7). Env override wins; unknown
+# hardware gets no relay action and a loud log line instead.
+detect_relay_pin() {
+    if [[ -n "${TIMELAPSE_RELAY_PIN:-}" ]]; then
+        printf '%s\n' "$TIMELAPSE_RELAY_PIN"; return 0
+    fi
+    local model=""
+    if [[ -r "${WATCHDOG_DEVICE_TREE_MODEL:-/proc/device-tree/model}" ]]; then
+        model=$(tr -d '\0' < "${WATCHDOG_DEVICE_TREE_MODEL:-/proc/device-tree/model}" | tr '[:upper:]' '[:lower:]')
+    fi
+    case "$model" in
+        *"orange pi 4 pro"*|*"orangepi 4 pro"*) printf '356\n' ;;
+        *"raspberry pi"*) printf '18\n' ;;
+        *) printf '\n' ;;
+    esac
+}
+RELAY_GPIO_PIN="$(detect_relay_pin)"
 GPIO_PATH="/sys/class/gpio"
 LOG_TAG="timelapse-watchdog"
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
@@ -19,6 +37,11 @@ WATCHDOG_STATE_DIR="${WATCHDOG_STATE_DIR:-/run/timelapse/watchdog}"
 DOWN_SINCE_FILE="${WATCHDOG_STATE_DIR}/agent-down-since"
 MAINTENANCE_UNTIL_FILE="${WATCHDOG_MAINTENANCE_UNTIL_FILE:-/run/timelapse/edge-agent-maintenance-until}"
 MAX_AGENT_DOWN_SECONDS="${MAX_AGENT_DOWN_SECONDS:-60}"
+# Progress heartbeat: the agent rewrites this file every main-loop
+# iteration (max idle sleep 300s). Active-but-hung must be restarted,
+# not just inactive (fund 7).
+AGENT_PROGRESS_FILE="${AGENT_PROGRESS_FILE:-/run/timelapse/agent-progress}"
+MAX_AGENT_PROGRESS_STALE_SECONDS="${MAX_AGENT_PROGRESS_STALE_SECONDS:-900}"
 MAX_MAINTENANCE_SECONDS="${MAX_MAINTENANCE_SECONDS:-900}"
 CHECK_INTERVAL_SECONDS="${CHECK_INTERVAL_SECONDS:-15}"
 
@@ -83,6 +106,10 @@ agent_down_seconds() {
 # This watchdog cuts power if the agent has been down for > MAX_AGENT_DOWN_SECONDS.
 
 ensure_relay_safe() {
+    if [[ -z "$RELAY_GPIO_PIN" ]]; then
+        log "CRITICAL: ukendt hardware — relay-pin ukendt, kan ikke tvinge kamera-relæ OFF (sæt TIMELAPSE_RELAY_PIN)"
+        return 0
+    fi
     # Check if GPIO is exported
     if [[ ! -d "$GPIO_PATH/gpio${RELAY_GPIO_PIN}" ]]; then
         return 0   # GPIO not active — relay is definitely off
@@ -111,6 +138,12 @@ ensure_relay_safe() {
     fi
 }
 
+ensure_relay_safe_force() {
+    [[ -n "$RELAY_GPIO_PIN" && -d "$GPIO_PATH/gpio${RELAY_GPIO_PIN}" ]] || return 0
+    log "Forcing relay OFF (pin ${RELAY_GPIO_PIN}) før agent-restart"
+    echo 1 > "$GPIO_PATH/gpio${RELAY_GPIO_PIN}/value" 2>/dev/null || true
+}
+
 # ── Agent health check ─────────────────────────────────────────────────────────
 
 check_agent() {
@@ -120,6 +153,21 @@ check_agent() {
 
     if [[ "$status" == "active" ]]; then
         rm -f -- "$DOWN_SINCE_FILE"
+        # Active is not the same as making progress.
+        if [[ -f "$AGENT_PROGRESS_FILE" ]]; then
+            local progress_mtime progress_age
+            progress_mtime=$(stat -c %Y "$AGENT_PROGRESS_FILE" 2>/dev/null || echo 0)
+            progress_age=$(( $(now_epoch) - progress_mtime ))
+            if (( progress_age > MAX_AGENT_PROGRESS_STALE_SECONDS )); then
+                if maintenance_hold_active; then
+                    return 1
+                fi
+                log "CRITICAL: agent active men uden progress i ${progress_age}s (>${MAX_AGENT_PROGRESS_STALE_SECONDS}s) — genstarter ${AGENT_SERVICE}.service"
+                ensure_relay_safe_force
+                "$SYSTEMCTL_BIN" restart "${AGENT_SERVICE}.service" || log "CRITICAL: restart af hængt agent fejlede"
+                return 1
+            fi
+        fi
         return 0
     fi
 
