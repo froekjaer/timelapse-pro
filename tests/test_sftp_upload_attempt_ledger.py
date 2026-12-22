@@ -1,9 +1,13 @@
-"""z.ai P-02: SFTP retries must persist and honor the configured attempt cap."""
+"""SFTP retries persist per target with backoff and no permanent cap.
+
+Phase-1 dataloss fix: the former MAX_UPLOAD_ATTEMPTS cap permanently
+abandoned undelivered captures; failures now only space retries out.
+"""
 
 from datetime import datetime, timezone
 from pathlib import Path
 
-from edge.upload.sftp import MAX_UPLOAD_ATTEMPTS, SFTPTarget, UploadManager
+from edge.upload.sftp import SFTPTarget, UploadManager
 from edge.utils.database import EdgeDatabase
 
 
@@ -12,17 +16,22 @@ class RetryDb:
         self.filepath = filepath
         self.attempts = 0
         self.completed = False
+        self.backed_off = False
         self.marked = []
 
-    def get_pending_uploads(self, target: str):
-        if self.completed:
+    def get_pending_uploads(self, target: str, limit: int = 50, exclude_ids=None):
+        if self.completed or self.backed_off or (exclude_ids and 1 in exclude_ids):
             return []
         return [{"id": 1, "filepath": str(self.filepath), "upload_attempts": self.attempts}]
 
-    def increment_upload_attempts(self, capture_id: int) -> int:
+    def record_upload_failure(self, capture_id: int, target: str, error: str = "", **kw):
         assert capture_id == 1
         self.attempts += 1
-        return self.attempts
+        self.backed_off = True  # not due again until backoff expires
+        return {"attempts": self.attempts, "next_retry_at": "2999-01-01T00:00:00Z"}
+
+    def is_uploaded(self, capture_id: int, target: str) -> bool:
+        return self.completed
 
     def mark_uploaded(self, capture_id: int, target: str):
         self.completed = True
@@ -47,7 +56,7 @@ def _manager(db: RetryDb) -> UploadManager:
     return manager
 
 
-def test_retry_pending_stops_after_persistent_attempt_cap(tmp_path: Path):
+def test_retry_pending_backs_off_but_never_abandons(tmp_path: Path):
     image = tmp_path / "capture.jpg"
     image.write_bytes(b"jpeg")
     db = RetryDb(image)
@@ -55,14 +64,20 @@ def test_retry_pending_stops_after_persistent_attempt_cap(tmp_path: Path):
     calls = []
     manager._upload_to_target = lambda *args, **kwargs: calls.append(args) or False
 
-    for _ in range(MAX_UPLOAD_ATTEMPTS + 5):
+    # Each due retry is attempted once, then backed off (not re-attempted
+    # in a tight loop), but there is no attempt count at which the
+    # undelivered capture is permanently abandoned.
+    for _ in range(25):
         manager.retry_pending("camera-1")
+        manager.retry_pending("camera-1")  # backed off: no extra attempt
+        db.backed_off = False             # simulate backoff expiry
 
-    assert db.attempts == MAX_UPLOAD_ATTEMPTS
-    assert len(calls) == MAX_UPLOAD_ATTEMPTS
+    assert db.attempts == 25
+    assert len(calls) == 25
+    assert not db.completed
 
 
-def test_successful_retry_is_counted_before_completion(tmp_path: Path):
+def test_successful_retry_marks_delivered(tmp_path: Path):
     image = tmp_path / "capture.jpg"
     image.write_bytes(b"jpeg")
     db = RetryDb(image)
@@ -71,7 +86,7 @@ def test_successful_retry_is_counted_before_completion(tmp_path: Path):
 
     result = manager.retry_pending("camera-1")
 
-    assert db.attempts == 1
+    assert db.attempts == 0
     assert db.marked == [(1, "customer_sftp")]
     assert result["customer_sftp"] == 1
 
