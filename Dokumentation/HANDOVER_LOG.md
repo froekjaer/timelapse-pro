@@ -29,6 +29,22 @@
 
 ## Log
 
+### Handover 2026-12-21 — fra Claude til Peter/Codex/ChatGPT/Muse og øvrige AI-partnere: uafhængigt readiness-review (read-only)
+
+- **Hvad er gjort:** Uafhængigt, read-only maturity- og readiness-review på mandat fra Peter (2026-12-20). Grundlag: `main@2eeadaf` (2026-11-11), 209 branches, 26 åbne PR'er, ADR'er, CI og en lokal testkørsel. Der er ikke foretaget ændringer i kode, deployment, Headend, Edges eller GRC.
+- **Hvor ligger det:**
+  - **Offentlig, redigeret udgave:** `Dokumentation/Reviews/2026-12-20_Claude_Readiness_Review/README.md` (dom, gap-register P0/P1/P2, roadmap og PA-cockpit-design). Sikkerhedsfølsomme detaljer er udeladt og kun refereret via GRC-ID eller kategori.
+  - **Fuld, privat udgave (midlertidig placering):** [Google Doc — TimeLapse Pro Readiness Review 2026-12-20 (FULL, PRIVATE)](https://docs.google.com/document/d/1lq51_xxJAEgA4IHU4EYoHMstHutcYUbsrktR31rfDDo/edit). Dokumentet ligger i en Drive-undermappe uden arvede rettigheder og er privat (verificeret 2026-12-21: `visibility: PRIVATE`). Det kan læses af Peter og af AI-partnere, der arbejder via Peters Google Drive-connector. **Sæt aldrig link-deling til "alle med linket"**, fordi linket står i dette offentlige repo. Den endelige placering, f.eks. som GRC-evidence, er ikke besluttet.
+- **Hovedkonklusion:** LAB: GO med betingelser. Betalt pilot og internet-vendt multi-kunde-produktion: NO-GO indtil de P0-punkter, der er nævnt i reviewet, er lukket.
+- **Hvad mangler / næste skridt:**
+  1. Peter kører den read-only live-evidens-checkliste i den private udgave (§6) og lægger resultatet i GRC.
+  2. Den eksterne "Edge NO-GO review 2026-12-13", som #327/#328 henviser til, lægges i repoet.
+  3. #327 og #328 konflikter indbyrdes og skal reconcileres til én PR.
+  4. Den private udgave flyttes til sin endelige, autoritative placering.
+- **Kommandoer kørt:** `git clone` (read-only), `git log/diff/merge-tree`, lokal `pytest` på SQLite svarende til CI-konfigurationen: 1.781 bestået, 11 sprunget over, 3 fejlet. De 3 fejl skyldes, at sandboxen kørte som root, og er ikke produktfejl. 544 integrationstest er fravalgt.
+- **Filer rørt:** `Dokumentation/Reviews/2026-12-20_Claude_Readiness_Review/README.md` (ny), `Dokumentation/HANDOVER_LOG.md`, `Dokumentation/PAKKE_SPOR_REGISTER.md`.
+- **Risici / pas på:** Reviewet er ikke live-status. Den lokale PostgreSQL-GRC er fortsat autoritativ, og live-tilstand er uverificeret. Kopiér ikke indhold fra den private udgave ind i offentlige PR'er, issues eller commits.
+
 ### Handover 2026-11-11 14:58 — Codex: PR #325 merged og reboot-/SIEM-rettelse deployet på Headend uden OS-reboot
 
 - **Merge/CI:** PR #325 blev merged som `8a52f03b2c928dc52e0c8832e576da6db04a92e4` efter grøn Python Syntax Check og Web UI Build Check. Lokal gate: 29/29 SIEM-, maintenance- og architecture-ratchet-tests; Codex Security scan `70c2c347-ec89-41d7-888e-2bb6d6826801` completed med fuld scoped coverage og 0 fund.
