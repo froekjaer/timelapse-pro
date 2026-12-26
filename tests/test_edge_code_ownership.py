@@ -50,14 +50,17 @@ class Tree:
         self.chowns, self.chmods = [], []
 
     def lstat(self, path, *a, **k):
+        # Simulate ownership independently of who runs the tests: code under
+        # opt/timelapse starts legacy-owned; a recorded chown makes it root.
         st = os_lstat(path)
-        if str(path).startswith(str(self.root / "opt/timelapse")) and \
-                not stat.S_ISLNK(st.st_mode) and str(path) not in getattr(self, "fixed", set()):
-            values = list(st)
-            values[stat.ST_UID] = LEGACY_UID
-            values[stat.ST_GID] = LEGACY_UID
-            return os.stat_result(values)
-        return st
+        if stat.S_ISLNK(st.st_mode):
+            return st
+        values = list(st)
+        if str(path) in getattr(self, "fixed", set()):
+            values[stat.ST_UID] = values[stat.ST_GID] = 0
+        elif str(path).startswith(str(self.root / "opt/timelapse")):
+            values[stat.ST_UID] = values[stat.ST_GID] = LEGACY_UID
+        return os.stat_result(values)
 
     def chown(self, path, uid, gid, follow_symlinks=True):
         self.chowns.append((str(path), uid, gid, follow_symlinks))
