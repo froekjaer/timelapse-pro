@@ -29,6 +29,44 @@
 
 ## Log
 
+### STATUS 2026-12-26 23:15 — Claude: samlet status efter dagens Edge2-arbejde, og hvad der mangler
+
+**Handover-posterne er spredt over flere branches, indtil de er merget.** Denne post (på #332) er den samlede status. #333 og #330 har deres egne poster.
+
+**Lukket og verificeret live i dag (LAB, Edge2 `TL-043EB9E72EFD`; Edge1 ikke ændret):**
+- **Tidsrettelse og MFA-login fra iPhone virker.** Peter har testet det i praksis på `v2.9.1-lab.7` (`0120114`, artefakt `TL-ART-20261226-012011400689`, opdatering #558 deployet, `post_restart_health_confirmed`).
+- **Edge2's ur er korrekt.** Den nye `sync-time.sh` bruger Headend-tid via HTTPS, og den fælles tidslås er aktiv. Uret var 42 dage bagud og blev nulstillet ved hver boot af `fake-hwclock`.
+- **Root-ejerskab:** baseline-trinnet `code_ownership` rettede 2.927 elementer. Der er 0 ikke-root-ejede elementer under `/opt/timelapse`.
+- **INA219-målekort på Edge2:** `overlays=i2c0` er tilføjet (backup `/boot/orangepiEnv.txt.pre-ina219-20261226`), og Edge1's `power_monitor`-konfiguration er kopieret til Edge2. Status `ok`, 12,30 V / 0,32 A, scope camera.
+
+**Åbne PR'er fra i dag, i anbefalet merge-rækkefølge:**
+1. **#332** `chatgpt/fix-edge-manual-clock-20261226` (head `b4639c0`, CI grøn): RTC-sikker tidsrettelse, fælles tidslås, `code_ownership`, **Python 3.10-rettelse**. **Haster:** main crasher i dag på Ubuntu 22.04-Edges (`datetime.UTC`).
+2. **#333** `claude/fix-image-code-ownership-20261226` (head `33f787d`): image-injektoren gør `/opt/timelapse` og `/etc/timelapse` root-ejet. Fuldt image-build og first-boot er ikke testet.
+3. **#330**: det offentlige readiness-review fra 2026-12-20.
+
+**Næste arbejde (Peter GO 2026-12-26):** saml **#327** (datatab/upload-kø) og **#328** (image-integritet, provisionering, watchdog, holdbar rollback) til ét spor.
+- #327 og #328 konflikter indbyrdes (`edge/utils/database.py`, dobbelt genstart-SFTP-rettelse).
+- #328 konflikter med #333 (`inject_edge_image.py`).
+- Ingen af dem konflikter med #332.
+- **Forudsætning:** NO-GO-reviewet fra 2026-12-13 er ikke i repoet og skal lægges ind.
+- **Accept:** de 33 eksisterende tests plus en soak-test på Edge2 (24–72 t med strømsvigt, genstart og offline), hvor billedoptællingen viser 0 manglende og 0 dubletter.
+
+**Åbne fund fra i dag (ikke rettet):**
+- Edge2-signeringsnøglen `4adba2e0…` er ikke tilmeldt Headend (registreret `1df8195a…` er stale siden 2026-08-06).
+- Commissioning-nøglerne er stadig aktive. Edge1 kan deaktiveres nu; Edge2 kræver først ét personligt servicetekniker-login.
+- Agenten genopbygger ikke `DiagnosticsCollector` ved konfigurationsændring.
+- `_systemd_ntp_active` i `totp-service.py` bruger `timedatectl` og giver altid "ikke synkroniseret" på Edge2.
+- `totp_login_guard.py` og `camera/service_stream.py` mangler i `management_runtime_paths`.
+- Ældre Orange Pi 4 Pro-enheder fra før 2026-11-04 mangler `overlays=i2c0`, og der er ingen runtime-mekanisme til at tilføje den.
+- Edge1-kandidat #559 (lab.7) afventer Peters beslutning.
+- OS- og Python-opdateringer afventer på begge Edges (#552–#555).
+
+**Fortsat åbne P0'er fra readiness-reviewet (status ikke ændret i dag):** P0-0 live GRC-snapshot, P0-1 beslutning om internet-eksponering, P0-2 Edge1-token-lækage, P0-3 fork-PR-indstilling for runner, P0-4 tenant-isolation (#297–#299), P0-5 datatab (#327/#328), P0-6 kryptering af data på Headend, P0-7 restore-test af DB og billeder.
+
+**Arbejdsmetode, der virkede i dag:**
+- Signerede lab-tags laves på Mac Mini'en over admin-SSH i en `/tmp`-klon, fordi TCC blokerer `~/projects`. Brug `git -c gpg.program=<loopback-wrapper> tag -s -u F8DEEDDDC2A03552` og push via `git@github.com:`.
+- Katalogisering sker med "Registrer seneste signerede tag". Godkend kun den enkelte enheds kandidat. Begge Edges er markeret `lab` og får hver deres kandidat.
+
 ### Handover 2026-12-26 12:25 — fra Claude til Peter/ChatGPT/Codex: v2.9.1-lab.7 deployet og verificeret på Edge2 (klar til iPhone-test)
 
 - **lab.6-rollback, årsag:** `#556` blev automatisk rullet tilbage (`post_restart_health_timeout`). Agenten crash-loopede på `ImportError: cannot import name 'UTC' from 'datetime'`, fordi `edge/headend_maintenance.py` brugte `datetime.UTC` (Python 3.11+). Edge2 kører Ubuntu 22.04 med Python 3.10, Edge1 kører 24.04 med 3.12. Det er sandsynligvis også grunden til, at Edge2 har siddet fast på lab.68 siden oktober. Rollback'en efterlod Edge2 sundt på lab.68.
