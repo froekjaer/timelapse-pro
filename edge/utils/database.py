@@ -14,13 +14,13 @@ import json
 import logging
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger(__name__)
 
-DB_VERSION = 4
+DB_VERSION = 5
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -138,6 +138,20 @@ CREATE TABLE IF NOT EXISTS capture_slots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_capture_slots_scheduled ON capture_slots(scheduled_at);
+
+-- Per-target retry/backoff state. One row per (capture, transport) so a
+-- failing customer-SFTP delivery can neither consume the backup target's
+-- attempts nor head-of-line block later captures. There is deliberately
+-- no permanent attempt cap: next_retry_at only spaces retries out.
+CREATE TABLE IF NOT EXISTS upload_retry_state (
+    capture_id      INTEGER NOT NULL REFERENCES captures(id),
+    target          TEXT NOT NULL,   -- canonical upload column / sync key
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    next_retry_at   TEXT,
+    last_error      TEXT,
+    PRIMARY KEY (capture_id, target)
+);
 """
 
 
@@ -198,10 +212,26 @@ class EdgeDatabase:
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_capture_slots_scheduled ON capture_slots(scheduled_at)")
-        conn.execute(
-            "UPDATE captures SET uploaded_secondary=1 "
-            "WHERE uploaded_primary=1 AND uploaded_secondary=0"
-        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS upload_retry_state (
+                capture_id      INTEGER NOT NULL REFERENCES captures(id),
+                target          TEXT NOT NULL,
+                attempts        INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at TEXT,
+                next_retry_at   TEXT,
+                last_error      TEXT,
+                PRIMARY KEY (capture_id, target)
+            )
+        """)
+        # NOTE (phase-1 dataloss fix): a previous migration ran on every
+        # startup and set uploaded_secondary=1 wherever the primary upload
+        # had succeeded. That silently marked customer-SFTP deliveries as
+        # done without any SFTP receipt, after which local retention could
+        # delete the only remaining copy. Delivery flags must only ever be
+        # set by mark_uploaded() after a verified transport receipt, so no
+        # such backfill exists here. Rows already falsely flagged by the old
+        # code cannot be distinguished from genuinely delivered rows and
+        # are therefore left untouched (no speculative re-delivery).
         if current_version < DB_VERSION:
             conn.execute(
                 "INSERT OR REPLACE INTO schema_version VALUES (?, ?)",
@@ -306,12 +336,73 @@ class EdgeDatabase:
         capture_id: int,
         target: str,
     ) -> None:
+        """Mark one transport delivered. Call ONLY after a verified receipt
+        from that transport (API success / SFTP size-verified put)."""
         col = _upload_column(target)
         with self._connect() as conn:
             conn.execute(
                 f"UPDATE captures SET {col}=1, uploaded_at=? WHERE id=?",
                 (_now(), capture_id)
             )
+            conn.execute(
+                "DELETE FROM upload_retry_state WHERE capture_id=? AND target=?",
+                (capture_id, col),
+            )
+
+    def is_uploaded(self, capture_id: int, target: str) -> bool:
+        col = _upload_column(target)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {col} AS delivered FROM captures WHERE id=?",
+                (capture_id,),
+            ).fetchone()
+            return bool(row and row["delivered"])
+
+    def record_upload_failure(
+        self,
+        capture_id: int,
+        target: str,
+        error: str = "",
+        *,
+        base_delay_s: int = 60,
+        max_delay_s: int = 3600,
+        now: Optional[datetime] = None,
+    ) -> dict:
+        """Record a failed delivery attempt for one transport and schedule
+        its next retry with capped exponential backoff.
+
+        Returns {attempts, next_retry_at}. There is no permanent cap: an
+        undelivered capture stays pending (and locally retained) until a
+        transport receipt marks it delivered, however many attempts fail.
+        `target` may also be the metadata-sync key 'synced_to_headend'.
+        """
+        key = target if target == "synced_to_headend" else _upload_column(target)
+        now = now or datetime.now(timezone.utc)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM upload_retry_state "
+                "WHERE capture_id=? AND target=?",
+                (capture_id, key),
+            ).fetchone()
+            attempts = int(row["attempts"] or 0) + 1 if row else 1
+            delay = min(max_delay_s, base_delay_s * (2 ** min(attempts - 1, 16)))
+            next_retry = now + timedelta(seconds=delay)
+            conn.execute(
+                """
+                INSERT INTO upload_retry_state
+                    (capture_id, target, attempts, last_attempt_at,
+                     next_retry_at, last_error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(capture_id, target) DO UPDATE SET
+                    attempts=excluded.attempts,
+                    last_attempt_at=excluded.last_attempt_at,
+                    next_retry_at=excluded.next_retry_at,
+                    last_error=excluded.last_error
+                """,
+                (capture_id, key, attempts, _fmt(now), _fmt(next_retry),
+                 str(error)[:500]),
+            )
+            return {"attempts": attempts, "next_retry_at": _fmt(next_retry)}
 
     def is_file_uploaded(self, filepath: str) -> bool:
         """Return True if the file has been uploaded to primary."""
@@ -322,13 +413,45 @@ class EdgeDatabase:
             ).fetchone()
             return bool(row and row["uploaded_primary"])
 
-    def get_pending_uploads(self, target: str = "primary", limit: int = 50) -> list[dict]:
-        """Return captures not yet uploaded to the given target."""
+    def get_pending_uploads(
+        self,
+        target: str = "primary",
+        limit: int = 50,
+        *,
+        exclude_ids: Optional[list[int]] = None,
+        now: Optional[datetime] = None,
+    ) -> list[dict]:
+        """Return captures due for delivery to the given target, oldest first.
+
+        Captures whose per-target backoff has not yet expired are skipped
+        (not returned), so one poison/unreachable item cannot head-of-line
+        block later captures; it becomes due again after its backoff.
+        Captures whose local files were already pruned are never returned:
+        there is nothing left to deliver and they must not block the queue.
+        """
         col = _upload_column(target)
+        now_s = _fmt(now or datetime.now(timezone.utc))
+        exclude = [int(i) for i in (exclude_ids or [])]
+        exclude_sql = ""
+        params: list = [now_s]
+        if exclude:
+            exclude_sql = f" AND c.id NOT IN ({','.join('?' * len(exclude))})"
+            params.extend(exclude)
+        params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM captures WHERE {col}=0 ORDER BY captured_at LIMIT ?",
-                (limit,)
+                f"""
+                SELECT c.* FROM captures c
+                LEFT JOIN upload_retry_state r
+                       ON r.capture_id = c.id AND r.target = '{col}'
+                WHERE c.{col}=0
+                  AND c.local_files_deleted_at IS NULL
+                  AND (r.next_retry_at IS NULL OR r.next_retry_at <= ?)
+                  {exclude_sql}
+                ORDER BY c.captured_at, c.id
+                LIMIT ?
+                """,
+                params,
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -388,12 +511,36 @@ class EdgeDatabase:
             row = conn.execute("SELECT * FROM captures WHERE id=?", (capture_id,)).fetchone()
             return dict(row) if row else None
 
-    def get_unsynced_captures(self, limit: int = 100) -> list[dict]:
-        """Return captures not yet synced to headend API."""
+    def get_unsynced_captures(
+        self,
+        limit: int = 100,
+        *,
+        exclude_ids: Optional[list[int]] = None,
+        now: Optional[datetime] = None,
+    ) -> list[dict]:
+        """Return captures due for metadata sync (backoff-aware, see
+        get_pending_uploads)."""
+        now_s = _fmt(now or datetime.now(timezone.utc))
+        exclude = [int(i) for i in (exclude_ids or [])]
+        exclude_sql = ""
+        params: list = [now_s]
+        if exclude:
+            exclude_sql = f" AND c.id NOT IN ({','.join('?' * len(exclude))})"
+            params.extend(exclude)
+        params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM captures WHERE synced_to_headend=0 ORDER BY captured_at LIMIT ?",
-                (limit,)
+                f"""
+                SELECT c.* FROM captures c
+                LEFT JOIN upload_retry_state r
+                       ON r.capture_id = c.id AND r.target = 'synced_to_headend'
+                WHERE c.synced_to_headend=0
+                  AND (r.next_retry_at IS NULL OR r.next_retry_at <= ?)
+                  {exclude_sql}
+                ORDER BY c.captured_at, c.id
+                LIMIT ?
+                """,
+                params,
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -402,6 +549,10 @@ class EdgeDatabase:
             conn.execute(
                 "UPDATE captures SET synced_to_headend=1, synced_at=? WHERE id=?",
                 (_now(), capture_id)
+            )
+            conn.execute(
+                "DELETE FROM upload_retry_state WHERE capture_id=? AND target='synced_to_headend'",
+                (capture_id,),
             )
 
     # ── Diagnostics ──────────────────────────────────────────────────────────
@@ -480,8 +631,12 @@ class EdgeDatabase:
             return dict(row) if row else {}
 
 
+def _fmt(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _fmt(datetime.now(timezone.utc))
 
 
 def _upload_column(target: str) -> str:
@@ -492,5 +647,12 @@ def _upload_column(target: str) -> str:
         "customer_sftp": "uploaded_secondary",
         "tertiary": "uploaded_tertiary",
         "backup_sftp": "uploaded_tertiary",
+        "secondary_sftp": "uploaded_secondary",
     }
-    return mapping.get(target, "uploaded_secondary")
+    try:
+        return mapping[target]
+    except KeyError:
+        # Never guess: silently mapping an unknown transport onto the
+        # customer-SFTP flag could mark an undelivered capture delivered
+        # (and locally deletable). Fail loudly instead.
+        raise ValueError(f"Unknown upload target: {target!r}") from None

@@ -17,7 +17,8 @@ upload. Creates remote directory structure automatically.
 Implements a persistent retry queue backed by the local SQLite DB.
 
 SABSA: Availability  — store-and-forward, never loses an image
-       Integrity     — SHA-256 verified post-upload
+       Integrity     — remote size verified post-upload before the
+                       capture is marked delivered for this target
        Accountability — every upload attempt logged
 """
 
@@ -33,7 +34,14 @@ import paramiko
 
 log = logging.getLogger(__name__)
 
-MAX_UPLOAD_ATTEMPTS = 10
+# No permanent attempt cap: a capture stays pending (and locally retained)
+# until a size-verified SFTP receipt marks it delivered. Failures only
+# space retries out via per-target exponential backoff in the Edge DB
+# (record_upload_failure), so a poison item cannot block the queue and a
+# long outage cannot permanently abandon undelivered captures.
+RETRY_BASE_DELAY_S  = 60
+RETRY_MAX_DELAY_S   = 3600
+ESCALATE_EVERY      = 10   # log an escalation event every N failed attempts
 CONNECT_TIMEOUT_S   = 15
 TRANSFER_TIMEOUT_S  = 120
 
@@ -148,35 +156,90 @@ class UploadManager:
         """
         results = {}
         for target in self._targets:
+            # Duplicate guard: a target that already has a verified receipt
+            # (e.g. upload re-triggered after a restart) is not re-sent.
+            if capture_id and self._db.is_uploaded(capture_id, target.name):
+                results[target.name] = True
+                continue
             success = self._upload_to_target(target, capture_id, filepath, camera_id)
             results[target.name] = success
             if success:
                 self._db.mark_uploaded(capture_id, target.name)
+            elif capture_id:
+                self._record_failure(capture_id, target.name, "upload_capture failed")
         return results
 
-    def retry_pending(self, camera_id: str) -> dict[str, int]:
-        """Retry all pending uploads. Called after connectivity is restored."""
+    def _record_failure(self, capture_id: int, target_name: str, error: str) -> None:
+        try:
+            state = self._db.record_upload_failure(
+                capture_id, target_name, error,
+                base_delay_s=RETRY_BASE_DELAY_S, max_delay_s=RETRY_MAX_DELAY_S,
+            )
+        except Exception as exc:  # never let bookkeeping mask the failure
+            log.warning("Could not record SFTP retry state for %s/%s: %s",
+                        capture_id, target_name, exc)
+            return
+        if state["attempts"] % ESCALATE_EVERY == 0:
+            log.error(
+                "SFTP delivery still failing after %d attempts: capture=%s "
+                "target=%s next_retry_at=%s (capture preserved locally)",
+                state["attempts"], capture_id, target_name,
+                state["next_retry_at"],
+            )
+            self._db.log_event(
+                self._device_id, "ERROR", "upload",
+                f"SFTP delivery escalated after {state['attempts']} attempts "
+                f"to {target_name}; capture preserved locally",
+                {"capture_id": capture_id, "target": target_name,
+                 "attempts": state["attempts"],
+                 "next_retry_at": state["next_retry_at"]},
+            )
+
+    def retry_pending(self, camera_id: str, limit_per_target: int = 50) -> dict[str, int]:
+        """Retry due pending uploads per target, oldest first.
+
+        Head-of-line isolation: a failing or missing-file capture is put
+        into per-target backoff and later captures in the same run are
+        still attempted; batches keep being fetched (excluding ids already
+        tried in this run) until `limit_per_target` deliveries succeed or
+        no due captures remain. Nothing is ever dropped for exceeding an
+        attempt count.
+        """
         counts = {t.name: 0 for t in self._targets}
         for target in self._targets:
-            pending = self._db.get_pending_uploads(target.name)
-            if not pending:
-                continue
-            log.info("Retrying %d pending uploads to %s", len(pending), target.name)
-            for row in pending:
-                if row.get("upload_attempts", 0) >= MAX_UPLOAD_ATTEMPTS:
-                    continue
-                filepath = Path(row["filepath"])
-                if not filepath.exists():
-                    continue
-                attempt_number = self._db.increment_upload_attempts(row["id"])
-                log.debug(
-                    "SFTP retry attempt %d/%d for capture %s to %s",
-                    attempt_number, MAX_UPLOAD_ATTEMPTS, row["id"], target.name,
+            tried: list[int] = []
+            while counts[target.name] < limit_per_target:
+                pending = self._db.get_pending_uploads(
+                    target.name,
+                    limit=max(1, limit_per_target - counts[target.name]),
+                    exclude_ids=tried,
                 )
-                success = self._upload_to_target(target, row["id"], filepath, camera_id)
-                if success:
-                    self._db.mark_uploaded(row["id"], target.name)
-                    counts[target.name] += 1
+                if not pending:
+                    break
+                log.info("Retrying %d pending uploads to %s",
+                         len(pending), target.name)
+                for row in pending:
+                    tried.append(row["id"])
+                    filepath = Path(row["filepath"])
+                    if not filepath.exists():
+                        # Preserve the row (never mark delivered); back it
+                        # off so it cannot head-of-line block the queue.
+                        log.warning(
+                            "Pending SFTP capture %s missing locally: %s "
+                            "(kept pending, not marked delivered)",
+                            row["id"], filepath,
+                        )
+                        self._record_failure(row["id"], target.name,
+                                             f"local file missing: {filepath}")
+                        continue
+                    success = self._upload_to_target(
+                        target, row["id"], filepath, camera_id)
+                    if success:
+                        self._db.mark_uploaded(row["id"], target.name)
+                        counts[target.name] += 1
+                    else:
+                        self._record_failure(row["id"], target.name,
+                                             "SFTP retry failed")
         return counts
 
     # ── Internal ───────────────────────────────────────────────────────────
@@ -199,6 +262,18 @@ class UploadManager:
                     filepath.name, target.username, target.host, remote_path
                 )
                 sftp.put(str(filepath), remote_path)
+                # Verified receipt: only a remote file of exactly the local
+                # size counts as delivered. A truncated/failed transfer
+                # raises here and the capture stays pending for retry; the
+                # deterministic remote path makes a retry overwrite the
+                # same object rather than create a duplicate.
+                remote_size = sftp.stat(remote_path).st_size
+                local_size = filepath.stat().st_size
+                if remote_size != local_size:
+                    raise IOError(
+                        f"SFTP size mismatch for {filepath.name}: "
+                        f"remote={remote_size} local={local_size}"
+                    )
 
                 sidecar_local  = filepath.with_suffix('.json')
                 sidecar_remote = str(PurePosixPath(remote_dir) / sidecar_local.name)
