@@ -4,7 +4,7 @@ TimeLapse Pro — Edge Disk Image Builder (multi-hardware)
 Bygger et flashbart edge-image til et givet hardware-target.
 
 Understøttede targets:
-  orangepi4pro      — OrangePi 4 Pro (RK3399, arm64)
+  orangepi4pro      — OrangePi 4 Pro (Allwinner A733, arm64)
   orangepi-pc-plus  — OrangePi PC Plus (H3, armhf/32-bit)
   rpi4              — Raspberry Pi 4 (BCM2711, arm64)
   rpi5              — Raspberry Pi 5 (BCM2712, arm64)
@@ -352,6 +352,21 @@ def build_edge_image(
             f"Installer på et eksisterende JetPack-system."
         )
 
+    # GO gate (2026-12-13): targets whose rootfs/base combination is known
+    # broken must fail closed here instead of producing a signed rootfs
+    # that can never become a working flashable image.
+    #  - orangepi-pc-plus (armhf): generated Dockerfile is ubuntu:22.04
+    #    (Python 3.10) while the Armbian base is Debian trixie
+    #    (Python 3.12); the copied venv cannot run on the base.
+    #  - rpi5: docker_base is ubuntu:24.04 but Dockerfile.edge is
+    #    ubuntu:22.04, and base_image.sha256 is not pinned.
+    if target in {"orangepi-pc-plus", "rpi5"}:
+        raise RuntimeError(
+            f"Target '{target}' er blokeret indtil base-image/Dockerfile-"
+            "mismatch er rettet og verificeret (Edge GO-plan 2026-12-13). "
+            "Første GO-target er orangepi4pro (Allwinner A733)."
+        )
+
     arch          = tgt.get("arch", "arm64")
     docker_platform = tgt.get("docker_platform", "linux/arm64")
     display_name  = tgt.get("display_name", target)
@@ -571,6 +586,9 @@ def build_edge_image(
         "manifest_sha256":  manifest_sha,
         "signature":        signature,
         "signed_by":        signed_by,
+        "version":          version,
+        "source_commit":    provenance.get("commit", ""),
+        "source_branch":    provenance.get("branch", ""),
         "sbom_os_count":    len(sbom_packages),
         "sbom_venv_count":  len(pip_packages),
         "created_at":       manifest["created_at"],

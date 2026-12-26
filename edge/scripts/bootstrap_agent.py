@@ -28,6 +28,7 @@ import os
 import re
 import socket
 import subprocess
+import urllib.parse
 import sys
 import time
 from pathlib import Path
@@ -122,14 +123,54 @@ def _primary_mac() -> str:
     return mac
 
 
+def _validate_headend_url(headend_url: str) -> str:
+    """Enrollment sends the bootstrap token and receives an API token.
+
+    HTTPS is required for any non-loopback Headend (fund 6: enrollment
+    could previously happen over clear-text HTTP). Loopback HTTP is lab
+    only.
+    """
+    parsed = urllib.parse.urlparse(str(headend_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return str(headend_url).rstrip("/")
+    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+        return str(headend_url).rstrip("/")
+    raise ValueError(f"headend_url skal være HTTPS (loopback undtaget): {headend_url!r}")
+
+
+def _enrolled_marker_device_id() -> str:
+    """Device id recorded at enrollment, or '' if marker is unusable."""
+    try:
+        data = json.loads(ENROLL_DONE_MARKER.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    return str(data.get("device_id") or "") if isinstance(data, dict) else ""
+
+
 def _derive_device_id(mac: str) -> str:
     """Konvertér MAC til TL-AABBCCDDEEFF device_id (matcher eksisterende konvention)."""
     return f"TL-{mac.upper()}"
 
 
-def _generate_ssh_keypair() -> str:
-    """Generer ed25519 SSH-nøglepar; returner public key string."""
+def _generate_ssh_keypair(device_id: str = "") -> str:
+    """Generer ed25519 SSH-nøglepar; returner public key string.
+
+    An existing key is only reused when it is bound to this physical
+    device (owner marker written at generation). A key cloned from
+    another medium -- or baked into a shared image -- is regenerated so
+    two devices never share an identity (fund 6).
+    """
     DEVICE_KEYS_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+    owner_marker = DEVICE_KEYS_DIR / "id_ed25519.owner"
+    bound_owner = owner_marker.read_text().strip() if owner_marker.exists() else ""
+
+    if SSH_ID_KEY.exists() and device_id and bound_owner != device_id:
+        log.warning(
+            "Eksisterende SSH-nøgle er ikke bundet til %s (ejer=%r) — "
+            "regenererer unik nøgle (klon-beskyttelse)", device_id, bound_owner)
+        SSH_ID_KEY.unlink(missing_ok=True)
+        SSH_ID_KEY_PUB.unlink(missing_ok=True)
 
     if SSH_ID_KEY.exists() and SSH_ID_KEY_PUB.exists():
         log.info("SSH-nøgler eksisterer allerede — genbruger")
@@ -144,6 +185,8 @@ def _generate_ssh_keypair() -> str:
         )
         SSH_ID_KEY_PUB.write_text(result.stdout)
         SSH_ID_KEY_PUB.chmod(0o644)
+        if device_id:
+            owner_marker.write_text(device_id + "\n"); owner_marker.chmod(0o600)
         log.info("Public key ekstraheret: %s…", result.stdout.strip()[:40])
         return result.stdout.strip()
 
@@ -155,6 +198,8 @@ def _generate_ssh_keypair() -> str:
     )
     SSH_ID_KEY.chmod(0o600)
     SSH_ID_KEY_PUB.chmod(0o644)
+    if device_id:
+        owner_marker.write_text(device_id + "\n"); owner_marker.chmod(0o600)
     pubkey = SSH_ID_KEY_PUB.read_text().strip()
     log.info("SSH public key: %s…", pubkey[:40])
     return pubkey
@@ -301,8 +346,18 @@ def main() -> None:
     log.info("TimeLapse Pro — Bootstrap Agent")
     log.info("=" * 60)
 
-    # Allerede enrollet?
+    # Allerede enrollet? Only trust the marker when it belongs to THIS
+    # physical device. A cloned enrolled medium must be rejected, not
+    # started with the original device's identity/token/keys (fund 6).
     if ENROLL_DONE_MARKER.exists():
+        marker_device_id = _enrolled_marker_device_id()
+        derived = _derive_device_id(_primary_mac())
+        if not marker_device_id or marker_device_id != derived:
+            log.critical(
+                "Klon-afvisning: .enrolled tilhører %r, men denne Edge er %s. "
+                "Enrollment/agent startes IKKE. Flash et individuelt image "
+                "til denne enhed.", marker_device_id, derived)
+            sys.exit(1)
         log.info("Enhed allerede enrollet — afslutter (marker: %s)", ENROLL_DONE_MARKER)
         _activate_edge_service()
         return
@@ -310,6 +365,11 @@ def main() -> None:
     # 1. Læs bootstrap config
     cfg = _read_bootstrap_yaml()
     headend_url     = cfg.get("headend_url", "").rstrip("/")
+    try:
+        headend_url = _validate_headend_url(headend_url)
+    except ValueError as exc:
+        log.critical("Enrollment afvist: %s", exc)
+        sys.exit(1)
     bootstrap_token = cfg.get("bootstrap_token", "")
 
     if not headend_url or not bootstrap_token:
@@ -332,11 +392,18 @@ def main() -> None:
             expected_device_id, derived_device_id,
         )
         sys.exit(1)
-    device_id = cfg.get("device_id") or expected_device_id or derived_device_id
+    # No config device_id override: identity is MAC-derived and must match
+    # the individually provisioned expected_device_id (fund 6).
+    _cfg_device_id = str(cfg.get("device_id") or "")
+    if _cfg_device_id and not _cfg_device_id.startswith("${") and _cfg_device_id != derived_device_id:
+        log.critical("device_id-override i bootstrap.yaml afvist: %r != %s",
+                     _cfg_device_id, derived_device_id)
+        sys.exit(1)
+    device_id = derived_device_id
     log.info("Device ID: %s", device_id)
 
     # 4. SSH-nøglepar
-    ssh_pubkey = _generate_ssh_keypair()
+    ssh_pubkey = _generate_ssh_keypair(device_id)
 
     # 5. Enrollment
     result = _enroll(
@@ -359,6 +426,17 @@ def main() -> None:
         headend_url    = headend_url,
         hardware_model = hardware_model,
     )
+
+    # 6b. Slet bootstrap-token fra disk: den er brugt og skal ikke blive
+    # liggende som genbrugelig credential på enheden (fund 12).
+    try:
+        cfg_clean = dict(cfg)
+        cfg_clean["bootstrap_token"] = ""
+        BOOTSTRAP_YAML.write_text(yaml.safe_dump(cfg_clean, sort_keys=False))
+        BOOTSTRAP_YAML.chmod(0o600)
+        log.info("Bootstrap-token slettet fra %s efter enrollment", BOOTSTRAP_YAML)
+    except Exception as exc:
+        log.warning("Kunne ikke slette bootstrap-token: %s", exc)
 
     # 7. Marker som enrollet
     ENROLL_DONE_MARKER.parent.mkdir(parents=True, exist_ok=True)

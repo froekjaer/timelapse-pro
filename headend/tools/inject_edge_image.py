@@ -35,7 +35,7 @@ Brug fra Python:
 Brug fra CLI:
   python inject_edge_image.py --target rpi4 \\
       --rootfs /tmp/timelapse-edge-rpi4-20240614120000.rootfs.tar.gz \\
-      --bootstrap-token btk-abc123
+      # token via TIMELAPSE_BOOTSTRAP_TOKEN env, never argv
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,6 +152,56 @@ def _validate_bootstrap_token(token: str) -> None:
         raise ValueError(
             "Bootstrap-token indeholder ugyldige tegn eller har ugyldig længde"
         )
+
+
+def _validate_headend_url(headend_url: str) -> str:
+    """Enrollment carries a bootstrap token and returns an API token.
+
+    Require HTTPS for any non-loopback Headend so individual provisioning
+    material is never sent in clear text. Loopback HTTP stays allowed for
+    local lab builds only.
+    """
+    parsed = urllib.parse.urlparse(str(headend_url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return str(headend_url).rstrip("/")
+    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+        return str(headend_url).rstrip("/")
+    raise ValueError(
+        "headend_url skal være HTTPS (kun loopback må bruge HTTP til lab): "
+        f"{headend_url!r}"
+    )
+
+
+def _verify_rootfs_input(
+    rootfs_path: Path,
+    *,
+    target: str,
+    expected_sha256: str = "",
+    expected_target: str = "",
+) -> str:
+    """Fail closed if the rootfs tarball is not the one that was built.
+
+    The rootfs filename embeds its target; when the caller knows the
+    signed rootfs SHA-256 / target (the Headend build pipeline does),
+    both must match before anything is injected into a flashable image.
+    """
+    if expected_target and expected_target != target:
+        raise ValueError(
+            f"Rootfs-target {expected_target!r} matcher ikke image-target {target!r}"
+        )
+    if f"-{target}-" not in rootfs_path.name:
+        raise ValueError(
+            f"Rootfs-filnavn {rootfs_path.name!r} indeholder ikke target {target!r}; "
+            "nægter at injicere et rootfs bygget til anden hardware"
+        )
+    actual = _sha256_file(rootfs_path)
+    if expected_sha256 and actual != expected_sha256.lower():
+        raise ValueError(
+            f"Rootfs SHA-256 matcher ikke den signerede build: "
+            f"forventet {expected_sha256}, fik {actual}"
+        )
+    return actual
 
 
 def _validate_tunnel_settings(
@@ -291,14 +342,12 @@ def _download_base_image(
                 img_name = img_name + ".img"
         cached_img = cache_subdir / img_name
 
-        if (
-            cached_img.exists()
-            and cached_img.stat().st_size > 10 * 1024 * 1024
-            and cached_compressed.exists()
-        ):
-            _verify_base_image_archive(cached_compressed, expected_sha256, progress)
-            progress(f"✅ Base-image cachet: {cached_img.name} ({cached_img.stat().st_size // (1024*1024)} MB)")
-            return cached_img
+        # GO gate (2026-12-13, fund 3): the extracted .img in cache is NOT
+        # covered by the archive checksum. Never return it as-is -- a
+        # tampered/corrupt extraction would otherwise be signed into the
+        # flashable image. Always re-extract from the verified archive.
+        if cached_img.exists():
+            cached_img.unlink()
 
         if not cached_compressed.exists():
             progress(f"⬇️  Downloader fra Google Drive (id={_gdrive_id})...")
@@ -355,14 +404,12 @@ def _download_base_image(
             img_name = img_name + ".img"
         cached_img = cache_subdir / img_name
 
-        if (
-            cached_img.exists()
-            and cached_img.stat().st_size > 10 * 1024 * 1024
-            and cached_compressed.exists()
-        ):
-            _verify_base_image_archive(cached_compressed, expected_sha256, progress)
-            progress(f"✅ Base-image cachet: {cached_img.name} ({cached_img.stat().st_size // (1024*1024)} MB)")
-            return cached_img
+        # GO gate (2026-12-13, fund 3): the extracted .img in cache is NOT
+        # covered by the archive checksum. Never return it as-is -- a
+        # tampered/corrupt extraction would otherwise be signed into the
+        # flashable image. Always re-extract from the verified archive.
+        if cached_img.exists():
+            cached_img.unlink()
 
         if not cached_compressed.exists():
             progress(f"⬇️  Downloader base-image: {url_filename}")
@@ -541,6 +588,7 @@ for TAR_PATH in \
     "etc/systemd/system/timelapse-timesync.service" \
     "etc/systemd/system/timelapse-timesync.timer" \
     "etc/systemd/system/timelapse-watchdog.service" \
+    "etc/systemd/system/timelapse-app-update-guard.service" \
     "etc/systemd/system/timelapse-system-baseline.service" \
     "etc/systemd/system/timelapse-bt-address.service" \
     "etc/systemd/system/timelapse-nightly-reboot.service" \
@@ -598,6 +646,7 @@ chmod 600 /mnt/root/etc/timelapse/bootstrap.yaml
 
 # The image receives a unique, camera-bound break-glass TOTP secret. There is
 # deliberately no shared factory default.
+BT_TOTP_SECRET="$(cat /work/bt-totp-secret)"
 cat > /mnt/root/etc/timelapse/bt-config.yaml << EOF
 totp:
   secret: ${BT_TOTP_SECRET:?missing unique device TOTP secret}
@@ -753,7 +802,7 @@ done
 # timers (timesync, nightly reboot) — the same set app updates manage.
 TIMERS_WANTS_DIR=/mnt/root/etc/systemd/system/timers.target.wants
 mkdir -p "$TIMERS_WANTS_DIR"
-for UNIT in timelapse-watchdog.service timelapse-system-baseline.service timelapse-bt-address.service; do
+for UNIT in timelapse-watchdog.service timelapse-system-baseline.service timelapse-bt-address.service timelapse-app-update-guard.service; do
     if [ -f "/mnt/root/etc/systemd/system/$UNIT" ]; then
         ln -sf "/etc/systemd/system/$UNIT" "$WANTS_DIR/$UNIT"
         echo "[inject]   $UNIT aktiveret"
@@ -771,7 +820,10 @@ for UNIT in timelapse-timesync.timer timelapse-nightly-reboot.timer; do
 done
 
 # ── WiFi konfiguration ───────────────────────────────────────────────────────
-# WIFI_METHOD, WIFI_SSID, WIFI_PASSWORD, WIFI_COUNTRY sættes via env-vars fra Python
+# WIFI_METHOD/WIFI_SSID/WIFI_COUNTRY via env; the password itself is a
+# short-lived file (never a Docker env value inspectable via docker inspect).
+WIFI_PASSWORD=""
+if [ -f /work/wifi-password ]; then WIFI_PASSWORD="$(cat /work/wifi-password)"; fi
 if [ -n "${WIFI_SSID:-}" ] && [ -n "${WIFI_PASSWORD:-}" ]; then
     WIFI_COUNTRY="${WIFI_COUNTRY:-DK}"
     echo "[inject] Konfigurerer WiFi (SSID: ${WIFI_SSID}, metode: ${WIFI_METHOD:-wpa_supplicant})..."
@@ -887,6 +939,8 @@ GPSD_EOF
 fi
 
 # ── Device SSH private key (edge → headend reverse tunnel) ───────────────────
+DEVICE_SSH_PRIVATE_KEY=""
+if [ -f /work/device-ssh-private-key ]; then DEVICE_SSH_PRIVATE_KEY="$(cat /work/device-ssh-private-key)"; fi
 if [ -n "${DEVICE_SSH_PRIVATE_KEY:-}" ] && [ -n "${SSH_TUNNEL_PORT:-}" ]; then
     echo "[inject] Injecterer device SSH private key til reverse tunnel..."
     mkdir -p /mnt/root/etc/timelapse/device_keys
@@ -960,6 +1014,44 @@ SSHD_MATCH_EOF
         echo "[inject]   sshd Match-blok for emergency tilføjet"
     fi
 fi
+
+# ── Clone / identity hardening (2026-12-13 GO review, fund 6) ───────────────
+# A flashable image is built for ONE physical Edge (expected_device_id).
+# Strip anything that would let a cloned medium reuse another device's
+# identity: vendor SSH host keys (regenerated by sshd/ssh-keygen on first
+# boot where absent -- verified in acceptance test), enrollment markers
+# and per-device tokens that may have leaked into a base/rootfs.
+rm -f /mnt/root/etc/ssh/ssh_host_*_key /mnt/root/etc/ssh/ssh_host_*_key.pub
+rm -f /mnt/root/etc/timelapse/.enrolled \
+      /mnt/root/etc/timelapse/node-agent.conf \
+      /mnt/root/opt/timelapse/edge/api_token.txt \
+      /mnt/root/opt/timelapse/edge/bootstrap.yaml
+echo "[inject] SSH host keys + enrollment state fjernet (unik identitet ved første boot)"
+# Lock vendor account passwords (known factory defaults). Pubkey login
+# for the Headend key above keeps working; password auth is already off
+# globally except the emergency break-glass account.
+if [ -f /mnt/root/etc/shadow ]; then
+    for VENDOR_USER in orangepi pi ubuntu; do
+        if grep -q "^${VENDOR_USER}:" /mnt/root/etc/shadow; then
+            sed -i "s|^${VENDOR_USER}:[^:]*:|${VENDOR_USER}:!:|" /mnt/root/etc/shadow
+            echo "[inject] Vendor-konto ${VENDOR_USER}: password låst"
+        fi
+    done
+fi
+
+# ── Flashable-image package SBOM + extra_packages gate (fund 4) ────────────
+# The signed manifest must describe THIS image, not the Docker rootfs.
+# Inventory the mounted vendor rootfs dpkg database; the host side parses
+# this TSV, embeds it in the signed manifest and fails closed before
+# compression/signing if a target-required package is absent (gphoto2 may
+# be satisfied by the source build in /usr/local injected above).
+dpkg-query --admindir=/mnt/root/var/lib/dpkg -W \
+    -f='${Package}\t${Version}\t${Architecture}\t${Status}\n' \
+    > /work/flashable-packages.tsv
+if [ -x /mnt/root/usr/local/bin/gphoto2 ]; then
+    printf 'gphoto2\tsource-build\tarm64\tinstall ok installed\n' >> /work/flashable-packages.tsv
+fi
+echo "[inject] Pakke-inventar fra flashbart image: $(wc -l < /work/flashable-packages.tsv) linjer"
 
 # ── Rettigheder ───────────────────────────────────────────────────────────────
 echo "[inject] Sætter rettigheder..."
@@ -1077,7 +1169,7 @@ def _inject_via_docker(
     local_mgmt_cert_pem: str = "",
     local_mgmt_key_pem: str = "",
     edge_local_ca_pem: str = "",
-) -> None:
+) -> dict:
     """
     Injectér agent-filer i base-image via Docker --privileged.
 
@@ -1111,16 +1203,13 @@ def _inject_via_docker(
         "-e", f"BOOT_OVERLAYS={boot_overlays}",
         "-e", f"WIFI_METHOD={wifi_method}",
         "-e", f"WIFI_SSID={wifi_ssid}",
-        "-e", f"WIFI_PASSWORD={wifi_password}",
         "-e", f"WIFI_COUNTRY={wifi_country or 'DK'}",
         "-e", f"HEADEND_SSH_PUBLIC_KEY={headend_ssh_pubkey}",
-        "-e", f"DEVICE_SSH_PRIVATE_KEY={device_ssh_privkey}",
         "-e", f"SSH_TUNNEL_PORT={ssh_tunnel_port}",
         "-e", f"TUNNEL_HEADEND_HOST={tunnel_headend_host}",
         "-e", f"TUNNEL_HEADEND_PORT={tunnel_headend_port}",
         "-e", f"TUNNEL_HEADEND_USER={tunnel_headend_user}",
         "-e", f"INTERACTIVE_SHELL_ENABLED={'true' if interactive_shell_enabled else 'false'}",
-        "-e", f"BT_TOTP_SECRET={bt_totp_secret}",
         "-e", f"BT_TOTP_SID={bt_totp_sid}",
         "-e", f"LOCAL_MGMT_HOSTNAME={local_mgmt_hostname}",
         "ubuntu:22.04", "sleep", "3600",
@@ -1167,6 +1256,10 @@ def _inject_via_docker(
         # than Docker environment variables, which are inspectable by local
         # Docker users for the lifetime of a container.
         for filename, content in {
+            # Secrets travel as short-lived files, never Docker env values.
+            "wifi-password": wifi_password,
+            "bt-totp-secret": bt_totp_secret,
+            "device-ssh-private-key": device_ssh_privkey,
             "local-mgmt.crt": local_mgmt_cert_pem,
             "local-mgmt.key": local_mgmt_key_pem,
             "edge-local-ca.crt": edge_local_ca_pem,
@@ -1215,7 +1308,33 @@ def _inject_via_docker(
                 f"{(cp_result.stderr or cp_result.stdout or '').strip()[:500]}"
             )
 
-        progress(f"✅ Injection OK")
+        # Package inventory of the flashable image itself (fund 4).
+        sbom_tsv = Path(tempfile.mkdtemp(prefix="timelapse-sbom-")) / "packages.tsv"
+        cp_sbom = subprocess.run(
+            ["docker", "cp", f"{container_id}:/work/flashable-packages.tsv", str(sbom_tsv)],
+            capture_output=True, text=True, timeout=120,
+        )
+        if cp_sbom.returncode != 0 or not sbom_tsv.exists():
+            raise RuntimeError("Kunne ikke hente pakke-inventar fra flashbart image; SBOM ville være ufuldstændig")
+        os_packages = []
+        for line in sbom_tsv.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 4 and parts[3].endswith("installed"):
+                os_packages.append({"name": parts[0], "version": parts[1], "arch": parts[2]})
+        if not os_packages:
+            raise RuntimeError("Tom pakke-SBOM fra flashbart image; imaget signeres ikke")
+        required = list(target.get("extra_packages", []) or [])
+        present = {pkg["name"] for pkg in os_packages}
+        missing = [pkg for pkg in required if pkg not in present]
+        if missing:
+            raise RuntimeError(
+                f"extra_packages mangler i det flashbare image: {missing}. "
+                "Levér pakkerne i base-image/offline bundle eller fjern de "
+                "afhængige units -- imaget bygges ikke med manglende afhængigheder."
+            )
+        progress(f"✅ Injection OK (SBOM: {len(os_packages)} OS-pakker fra flashbart image)")
+        return {"os_packages": os_packages, "required_extra_packages": required,
+                "missing_extra_packages": []}
 
     finally:
         # ── 5. Stop + fjern container ─────────────────────────────────────────
@@ -1269,6 +1388,11 @@ def inject_edge_image(
     local_mgmt_key_pem: str = "",
     edge_local_ca_pem: str = "",
     expected_device_id: str = "",
+    expected_rootfs_sha256: str = "",
+    expected_rootfs_target: str = "",
+    version: str = "",
+    source_commit: str = "",
+    source_branch: str = "",
 ) -> dict:
     """
     Injectér edge-agent i base-image og producér flashbart .img.gz.
@@ -1303,6 +1427,17 @@ def inject_edge_image(
 
     if not rootfs_path.exists():
         raise FileNotFoundError(f"rootfs.tar.gz ikke fundet: {rootfs_path}")
+    headend_url = _validate_headend_url(headend_url)
+    if target in {"orangepi-pc-plus", "rpi5"}:
+        raise RuntimeError(
+            f"Target '{target}' er blokeret indtil base/Dockerfile-mismatch er "
+            "rettet og verificeret (Edge GO-plan 2026-12-13)."
+        )
+    rootfs_sha256 = _verify_rootfs_input(
+        rootfs_path, target=target,
+        expected_sha256=expected_rootfs_sha256,
+        expected_target=expected_rootfs_target,
+    )
     _validate_bootstrap_token(bootstrap_token)
     _validate_tunnel_settings(
         device_private_key=device_ssh_privkey,
@@ -1390,7 +1525,7 @@ def inject_edge_image(
             "# Eller kør: python inject_edge_image.py --patch-token <img.gz> <token>\n"
         )
     progress_cb(f"   Headend URL: {headend_url}")
-    progress_cb(f"   Token: {'(placeholder)' if not bootstrap_token else bootstrap_token[:12] + '…'}")
+    progress_cb("   Token: (bages ind, værdi logges ikke)" if bootstrap_token else "   Token: (placeholder)")
 
     # ── Step 3: Docker injection ───────────────────────────────────────────
     progress_cb(f"\n🔨 Step 3/4: Injecterer agent via Docker --privileged...")
@@ -1400,7 +1535,7 @@ def inject_edge_image(
         progress_cb(f"   SSH authorized_keys: headend pubkey bages ind")
     if device_ssh_privkey and ssh_tunnel_port:
         progress_cb(f"   SSH reverse tunnel: port {ssh_tunnel_port} → {tunnel_headend_host}")
-    _inject_via_docker(
+    inject_sbom = _inject_via_docker(
         base_img             = work_img,
         rootfs_tar           = rootfs_path,
         output_img           = img_path,
@@ -1465,9 +1600,30 @@ def inject_edge_image(
         "hardware_configuration": {
             "boot_overlays": boot_overlays,
         },
+        "version": version or source_commit,
+        "source": {
+            "commit": source_commit,
+            "branch": source_branch,
+        },
         "source_rootfs": {
             "filename": rootfs_path.name,
-            "sha256": _sha256_file(rootfs_path),
+            "sha256": rootfs_sha256,
+            "target": target,
+        },
+        # SBOM generated from the flashable image's own dpkg database
+        # during injection -- this signed manifest therefore covers the
+        # exact .img.gz above (image.sha256) and its package content.
+        "sbom": {
+            "os_packages": inject_sbom["os_packages"],
+            "required_extra_packages": inject_sbom["required_extra_packages"],
+            "missing_extra_packages": inject_sbom["missing_extra_packages"],
+        },
+        "provisioning": {
+            "individual": True,
+            "expected_device_id": expected_device_id,
+            "headend_url_scheme": urllib.parse.urlparse(headend_url).scheme,
+            "credential_package": True,
+            "delete_after_flash": True,
         },
         "headend_url":   headend_url,
         "local_management": {
@@ -1516,6 +1672,9 @@ def inject_edge_image(
         "token_baked_in": bool(bootstrap_token),
         "created_at":     manifest["created_at"],
         "flash_instructions": manifest["flash_instructions"],
+        "version":        manifest["version"],
+        "source_commit":  source_commit,
+        "sbom_os_count":  len(inject_sbom["os_packages"]),
     }
 
     progress_cb(f"\n🎉 Flashbart image klar!")
@@ -1538,7 +1697,12 @@ def patch_token_in_image(
     Bruges hvis image blev bygget uden token (placeholder).
     Kræver Docker --privileged.
     """
-    _validate_bootstrap_token(new_token)
+    raise RuntimeError(
+        "patch-token er deaktiveret: det ændrer et signeret flashbart image "
+        "uden ny manifest-signatur/SBOM. Byg et nyt individuelt image med "
+        "inject_edge_image i stedet."
+    )
+    _validate_bootstrap_token(new_token)  # pragma: no cover
     out = img_gz.parent / img_gz.name.replace(".img.gz", f"-token.img.gz")
     work_dir = Path(tempfile.mkdtemp(prefix="timelapse-patch-"))
     try:
@@ -1628,7 +1792,8 @@ if __name__ == "__main__":
     p_inject.add_argument("--target",          required=True, choices=targets)
     p_inject.add_argument("--rootfs",          required=True, help="Sti til rootfs.tar.gz")
     p_inject.add_argument("--headend-url",     default=os.environ.get("TIMELAPSE_HEADEND_URL", "http://127.0.0.1:8000/api"))
-    p_inject.add_argument("--bootstrap-token", default="", help="Token der bages ind (tom = placeholder)")
+    p_inject.add_argument("--bootstrap-token-env", default="TIMELAPSE_BOOTSTRAP_TOKEN",
+                          help="Env-var med bootstrap-token (aldrig token i argv)")
     p_inject.add_argument("--gpg-key",         default=os.environ.get("TIMELAPSE_GPG_KEY"))
     p_inject.add_argument("--output-dir",      default=None)
     p_inject.add_argument("--cache-dir",       default=None, help="Cache-mappe til base-images")
@@ -1636,7 +1801,6 @@ if __name__ == "__main__":
     # patch-token
     p_patch = sub.add_parser("patch-token", help="Erstat token-placeholder i eksisterende .img.gz")
     p_patch.add_argument("image",  help="Sti til .img.gz")
-    p_patch.add_argument("token",  help="Bootstrap token")
 
     args = parser.parse_args()
 
@@ -1645,7 +1809,7 @@ if __name__ == "__main__":
             target          = args.target,
             rootfs_tar      = args.rootfs,
             headend_url     = args.headend_url,
-            bootstrap_token = args.bootstrap_token,
+            bootstrap_token=os.environ.get(args.bootstrap_token_env, ""),
             gpg_key_id      = args.gpg_key,
             output_dir      = args.output_dir,
             base_image_cache= args.cache_dir,
@@ -1653,7 +1817,7 @@ if __name__ == "__main__":
         print(json.dumps(result, indent=2))
 
     elif args.cmd == "patch-token":
-        out = patch_token_in_image(Path(args.image), args.token)
+        out = patch_token_in_image(Path(args.image), "")
         print(f"Patchet image: {out}")
 
     else:

@@ -16,8 +16,8 @@ def test_tick_claims_capture_slot_before_sync_poll() -> None:
 
 
 def test_capture_cycle_syncs_via_bounded_sync_captures() -> None:
-    # _sync_captures() itself is bounded (breaks after the first failed
-    # request — see test_failed_backlog_sync_stops_after_first_network_failure),
+    # _sync_captures() itself is bounded (pauses after 3 failed requests
+    # per run — see test_failed_backlog_sync_is_bounded_and_backed_off),
     # so calling it here does not risk walking an unbounded network backlog.
     # It must still run so a fresh capture reaches Headend promptly instead of
     # waiting for the next sync_interval poll — see
@@ -28,13 +28,16 @@ def test_capture_cycle_syncs_via_bounded_sync_captures() -> None:
     assert "self._upload_capture_transports(" in cycle
 
 
-def test_failed_backlog_sync_stops_after_first_network_failure() -> None:
+def test_failed_backlog_sync_is_bounded_and_backed_off() -> None:
+    # Phase-1 queue fix: a poison row is backed off and later rows still
+    # sync in the same run (no head-of-line block), while failed requests
+    # per run stay bounded so an outage cannot occupy the capture loop.
     source = _source("edge/agent.py")
     sync = source.split("def _sync_captures(", 1)[1].split("\n    def ", 1)[0]
     retry = source.split("def _retry_pending_api_uploads(", 1)[1].split("\n    def ", 1)[0]
-    assert "Capture sync stopped after first failed request" in sync
-    assert "API upload retry stopped after first failed request" in retry
-    assert "break" in sync and "break" in retry
+    assert "failures >= 3" in sync and "failures < 3" in retry
+    assert "record_upload_failure" in sync and "record_upload_failure" in retry
+    assert "break" in sync
 
 
 def test_capture_cycle_syncs_gps_time_before_camera_power_on() -> None:

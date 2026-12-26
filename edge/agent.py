@@ -76,6 +76,7 @@ from security               import verify_update_artifact
 from update_lifecycle import (
     cleanup_pending_app_update,
     load_pending_app_update,
+    mark_pending_app_update_awaiting_restart,
     mark_pending_app_update_health_confirmed,
     pending_app_update_path,
     release_receipt_matches_artifact,
@@ -362,6 +363,24 @@ class EdgeAgent:
 
     # ── Public entry points ────────────────────────────────────────────────
 
+    def _write_progress_heartbeat(self) -> None:
+        """Rewrite /run/timelapse/agent-progress each main-loop iteration.
+
+        The independent watchdog restarts an active-but-hung agent when
+        this file goes stale (fund 7); systemd is-active alone cannot
+        distinguish hung from healthy.
+        """
+        try:
+            progress = Path(os.environ.get(
+                "AGENT_PROGRESS_FILE", "/run/timelapse/agent-progress"))
+            progress.parent.mkdir(parents=True, exist_ok=True)
+            tmp = progress.with_name(f".agent-progress.tmp-{os.getpid()}")
+            tmp.write_text(datetime.now(timezone.utc).isoformat() + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, progress)
+        except Exception:
+            pass  # watchdog also covers inactive; never break the loop
+
     def run(self) -> None:
         """Main loop — runs until SIGTERM/SIGINT.
         Checks debug_mode on each iteration and switches to lab loop if enabled.
@@ -370,6 +389,7 @@ class EdgeAgent:
         self._startup()
 
         while self._running:
+            self._write_progress_heartbeat()
             try:
                 # Re-read schedule each iteration
                 self._cfg  = self._cfg_mgr.load()
@@ -566,17 +586,20 @@ class EdgeAgent:
         # 4. Retry any pending uploads from before last reboot
         camera_id = self._cfg.get("device", {}).get("device_id", "unknown")
         allowed, wait_s, _remaining_s = self._upload_slot_state()
+        api_retried = 0
         if allowed:
             api_retried = self._retry_pending_api_uploads()
             if api_retried:
                 log.info("Startup API upload retry: %d", api_retried)
-            retry_results = self._uploader.retry_pending(camera_id)
-            if any(v > 0 for v in retry_results.values()):
-                log.info("Startup SFTP upload retry: %s", retry_results)
-            if api_retried or any(v > 0 for v in retry_results.values()):
-                self._enforce_local_retention()
         else:
-            log.info("Startup upload retry deferred by Headend slot: next_slot_in_s=%s", wait_s)
+            log.info("Startup API upload retry deferred by Headend slot: next_slot_in_s=%s", wait_s)
+        # Customer/backup SFTP is an independent transport: the Headend API
+        # timeslot must never gate it (phase-1 queue fix).
+        retry_results = self._uploader.retry_pending(camera_id)
+        if any(v > 0 for v in retry_results.values()):
+            log.info("Startup SFTP upload retry: %s", retry_results)
+        if api_retried or any(v > 0 for v in retry_results.values()):
+            self._enforce_local_retention()
 
         # 5. Sync unsynced capture records to headend
         self._sync_captures()
@@ -2815,7 +2838,12 @@ class EdgeAgent:
             "edge/scripts/timelapse-wifi-ap.sh",
             "edge/scripts/gen-bt-cert.sh",
             "edge/scripts/sync-time.sh",
+            # Imported by the root TOTP service; must be root-owned and a
+            # change to it alone must still restart that service.
+            "edge/utils/manual_clock.py",
             "edge/scripts/watchdog.sh",
+            "edge/scripts/app-update-guard.sh",
+            "edge/scripts/timelapse-app-update-guard.service",
             "edge/scripts/timelapse_edge_maintenance.sh",
             "edge/scripts/timelapse_system_baseline.py",
             "edge/scripts/timelapse_bt_address.py",
@@ -2874,6 +2902,66 @@ class EdgeAgent:
                     backup_dest.parent.mkdir(parents=True, exist_ok=True)
                     _shutil.copy2(source, backup_dest)
             rollback_ready = True
+
+            # Durable rollback evidence BEFORE any candidate file/unit is
+            # installed (fund 10): power loss mid-install must still leave
+            # a marker + trusted guard that the persistent
+            # timelapse-app-update-guard.service re-runs at boot.
+            guard_managed_units = managed_unit_files if management_changed else ()
+            write_pending_app_update(
+                pending_path,
+                update_id=update_id,
+                artifact=artifact,
+                recovery_dir=recovery_dir,
+                managed_unit_files=guard_managed_units,
+                health_timeout_s=int(
+                    self._cfg.get("updates", {}).get("post_restart_health_timeout_s", 180)
+                ),
+                repo=repo,
+                state="installing",
+            )
+            guard_runner = write_post_restart_guard(recovery_dir)
+            python_runtime = Path("/opt/timelapse/venv/bin/python")
+            if not python_runtime.is_file():
+                raise RuntimeError("edge_python_runtime_missing_for_post_restart_guard")
+            guard_unit = f"timelapse-app-update-guard-{update_id}"
+            guard_result = _sp.run(
+                [
+                    "/usr/bin/systemd-run",
+                    f"--unit={guard_unit}",
+                    "--collect",
+                    "--no-block",
+                    "-p", "NoNewPrivileges=yes",
+                    "-p", "PrivateTmp=yes",
+                    str(python_runtime),
+                    str(guard_runner),
+                    str(pending_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if guard_result.returncode != 0:
+                raise RuntimeError(
+                    f"post_restart_guard_start_failed:{guard_result.stderr[-400:]}"
+                )
+            guard_active = False
+            for _ in range(10):
+                active = _sp.run(
+                    ["systemctl", "is-active", "--quiet", guard_unit],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if active.returncode == 0:
+                    guard_active = True
+                    break
+                time.sleep(0.2)
+            if not guard_active:
+                raise RuntimeError("post_restart_guard_not_active")
+            guard_started = True
 
             self._report_update(update_id, "installing")
             if management_changed:
@@ -3025,61 +3113,8 @@ class EdgeAgent:
             if persisted_receipt != release_receipt:
                 raise RuntimeError("release_receipt_readback_mismatch")
             log.info("App update %d release receipt persisted: %s", update_id, receipt_path)
+            mark_pending_app_update_awaiting_restart(pending_path)
 
-            guard_managed_units = managed_unit_files if management_changed else ()
-            write_pending_app_update(
-                pending_path,
-                update_id=update_id,
-                artifact=artifact,
-                recovery_dir=recovery_dir,
-                managed_unit_files=guard_managed_units,
-                health_timeout_s=int(
-                    self._cfg.get("updates", {}).get("post_restart_health_timeout_s", 180)
-                ),
-                repo=repo,
-            )
-            guard_runner = write_post_restart_guard(recovery_dir)
-            python_runtime = Path("/opt/timelapse/venv/bin/python")
-            if not python_runtime.is_file():
-                raise RuntimeError("edge_python_runtime_missing_for_post_restart_guard")
-            guard_unit = f"timelapse-app-update-guard-{update_id}"
-            guard_result = _sp.run(
-                [
-                    "/usr/bin/systemd-run",
-                    f"--unit={guard_unit}",
-                    "--collect",
-                    "--no-block",
-                    "-p", "NoNewPrivileges=yes",
-                    "-p", "PrivateTmp=yes",
-                    str(python_runtime),
-                    str(guard_runner),
-                    str(pending_path),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if guard_result.returncode != 0:
-                raise RuntimeError(
-                    f"post_restart_guard_start_failed:{guard_result.stderr[-400:]}"
-                )
-            guard_active = False
-            for _ in range(10):
-                active = _sp.run(
-                    ["systemctl", "is-active", "--quiet", guard_unit],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if active.returncode == 0:
-                    guard_active = True
-                    break
-                time.sleep(0.2)
-            if not guard_active:
-                raise RuntimeError("post_restart_guard_not_active")
-            guard_started = True
             self._report_update(update_id, "installing", "awaiting_post_restart_health")
             log.info(
                 "App update %d candidate installeret; separat guard aktiv — genstarter agent før deployed-status",
@@ -3657,16 +3692,23 @@ class EdgeAgent:
             if not unsynced:
                 return
             log.debug("Syncing %d captures to headend…", len(unsynced))
+            failures = 0
             for row in unsynced:
                 ok, _ = self._api.sync_capture(row)
                 if ok:
                     self._db.mark_synced(row["id"])
                 else:
-                    # Do not walk a large backlog while the Headend is down.
-                    # One bounded failed request is enough evidence; retrying
-                    # every row here can occupy the capture loop for hours.
-                    log.warning("Capture sync stopped after first failed request")
-                    break
+                    # Head-of-line isolation: back this row off and keep
+                    # syncing later rows, but bound failed requests per run
+                    # so a Headend outage cannot occupy the capture loop.
+                    failures += 1
+                    self._db.record_upload_failure(
+                        row["id"], "synced_to_headend", "metadata sync failed")
+                    log.warning("Capture sync failed for capture %s (%d this run)",
+                                row["id"], failures)
+                    if failures >= 3:
+                        log.warning("Capture sync paused after %d failures", failures)
+                        break
         except Exception as exc:
             log.warning("Capture sync error: %s", exc)
 
@@ -3674,9 +3716,15 @@ class EdgeAgent:
         """Upload a capture through primary API and optional SFTP destinations."""
         results: dict[str, bool] = {}
         row = self._db.get_capture(capture_id) if capture_id else None
-        if row:
+        if row and row.get("uploaded_primary"):
+            # Already has a verified primary receipt; do not re-send.
+            results["primary"] = True
+            results["api_primary"] = True
+        elif row:
             allowed, wait_s, remaining_s = self._upload_slot_state()
             if not allowed:
+                # Defer only the primary API transport. SFTP below is an
+                # independent transport and must not be gated by the slot.
                 log.info(
                     "API upload deferred by Headend slot: capture_id=%s filename=%s next_slot_in_s=%s",
                     capture_id,
@@ -3685,13 +3733,16 @@ class EdgeAgent:
                 )
                 results["primary"] = False
                 results["api_primary"] = False
-                return results
-            log.info("API upload slot open: remaining_s=%s", remaining_s)
-            ok, _ = self._api.upload_capture_files(row, filepath)
-            results["primary"] = ok
-            results["api_primary"] = ok
-            if ok:
-                self._db.mark_uploaded(capture_id, "primary")
+            else:
+                log.info("API upload slot open: remaining_s=%s", remaining_s)
+                ok, _ = self._api.upload_capture_files(row, filepath)
+                results["primary"] = ok
+                results["api_primary"] = ok
+                if ok:
+                    self._db.mark_uploaded(capture_id, "primary")
+                else:
+                    self._db.record_upload_failure(
+                        capture_id, "primary", "primary API upload failed")
         else:
             results["primary"] = False
             results["api_primary"] = False
@@ -3700,12 +3751,21 @@ class EdgeAgent:
         return results
 
     def _retry_pending_uploads_if_slot(self) -> None:
+        # SFTP retry runs regardless of the Headend API timeslot; per-target
+        # backoff in the DB bounds how often a failing item is re-attempted,
+        # and the per-run limit bounds loop time while draining a backlog.
+        camera_id = self._cfg.get("device", {}).get("device_id", "unknown")
+        sftp_results = self._uploader.retry_pending(camera_id, limit_per_target=10)
+        sftp_retried = sum(sftp_results.values())
+        if sftp_retried:
+            log.info("SFTP retry processed pending files: %s", sftp_results)
         allowed, wait_s, remaining_s = self._upload_slot_state()
-        if not allowed:
-            return
-        retried = self._retry_pending_api_uploads()
-        if retried:
-            log.info("API upload slot processed pending files: count=%d remaining_s=%s", retried, remaining_s)
+        retried = 0
+        if allowed:
+            retried = self._retry_pending_api_uploads()
+            if retried:
+                log.info("API upload slot processed pending files: count=%d remaining_s=%s", retried, remaining_s)
+        if retried or sftp_retried:
             self._enforce_local_retention()
 
     def _enforce_local_retention(self) -> None:
@@ -3724,20 +3784,47 @@ class EdgeAgent:
                 .get("timeslot", {})
                 .get("max_pending_per_window", 3)
             )
-            for row in self._db.get_pending_uploads("primary", limit=max(1, max_pending)):
-                filepath = Path(row["filepath"])
-                if not filepath.exists():
-                    continue
-                ok, _ = self._api.upload_capture_files(row, filepath)
-                if ok:
-                    self._db.mark_uploaded(row["id"], "primary")
-                    count += 1
-                else:
-                    # Preserve the local store-and-forward queue, but avoid
-                    # serialising several timeout/retry windows in the main
-                    # agent loop when communication is unavailable.
-                    log.warning("API upload retry stopped after first failed request")
+            # Head-of-line isolation with bounded failures: a poison or
+            # missing-file capture is backed off per-target and later
+            # captures are still attempted in this run; at most 3 failed
+            # requests per run so an outage cannot serialise timeouts in
+            # the main loop. Batches exclude ids already tried this run.
+            failures = 0
+            tried: list[int] = []
+            while count < max(1, max_pending) and failures < 3:
+                pending = self._db.get_pending_uploads(
+                    "primary",
+                    limit=max(1, max_pending) - count,
+                    exclude_ids=tried,
+                )
+                if not pending:
                     break
+                for row in pending:
+                    if count >= max(1, max_pending) or failures >= 3:
+                        break
+                    tried.append(row["id"])
+                    filepath = Path(row["filepath"])
+                    if not filepath.exists():
+                        log.warning(
+                            "Pending API capture %s missing locally: %s "
+                            "(kept pending, not marked delivered)",
+                            row["id"], filepath)
+                        self._db.record_upload_failure(
+                            row["id"], "primary",
+                            f"local file missing: {filepath}")
+                        failures += 1
+                        continue
+                    ok, _ = self._api.upload_capture_files(row, filepath)
+                    if ok:
+                        self._db.mark_uploaded(row["id"], "primary")
+                        count += 1
+                    else:
+                        self._db.record_upload_failure(
+                            row["id"], "primary", "primary API retry failed")
+                        failures += 1
+                        log.warning(
+                            "API upload retry failed for capture %s (%d this run)",
+                            row["id"], failures)
         except Exception as exc:
             log.warning("API upload retry error: %s", exc)
         return count

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -83,6 +84,13 @@ def _atomic_write_json(path: Path, payload: dict, *, mode: int = 0o600) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp, path)
         path.chmod(mode)
+        # fsync the directory so the rename itself survives power loss,
+        # not just the file contents (fund 10).
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -112,6 +120,7 @@ def write_pending_app_update(
     managed_unit_files: tuple[str, ...] | list[str] = (),
     health_timeout_s: int = 180,
     repo: Path = Path("/opt/timelapse"),
+    state: str = "awaiting_restart_health",
 ) -> dict:
     if path.exists():
         raise FileExistsError("pending_app_update_recovery_exists")
@@ -121,7 +130,7 @@ def write_pending_app_update(
     outputs = [str(rel) for rel in _safe_edge_output_paths(artifact)]
     payload = {
         "schema": PENDING_UPDATE_SCHEMA,
-        "state": "awaiting_restart_health",
+        "state": state,
         "update_id": int(update_id),
         "artifact_id": artifact_id,
         "source_commit": source_commit,
@@ -152,6 +161,24 @@ def pending_app_update_matches(path: Path, update_id: int, artifact: dict | None
     if version and str(payload.get("version") or "") != version:
         return False
     return True
+
+
+def mark_pending_app_update_awaiting_restart(path: Path) -> dict:
+    """Transition installing -> awaiting_restart_health after mutation.
+
+    The marker is written BEFORE candidate files are installed (state
+    ``installing``) so power loss mid-install still leaves durable
+    rollback evidence; this transition starts the health window.
+    """
+    payload = load_pending_app_update(path)
+    if not payload:
+        raise FileNotFoundError("pending_update_marker_missing")
+    if payload.get("state") == "rolled_back_by_guard":
+        raise RuntimeError("pending_update_already_rolled_back")
+    payload["state"] = "awaiting_restart_health"
+    payload["install_completed_at"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_json(path, payload)
+    return payload
 
 
 def mark_pending_app_update_health_confirmed(path: Path) -> dict:
@@ -202,6 +229,8 @@ def write_post_restart_guard(recovery_dir: Path) -> Path:
     module_path = recovery_dir / "update_lifecycle_guard.py"
     module_path.write_text(_TRUSTED_MODULE_SOURCE, encoding="utf-8")
     module_path.chmod(0o700)
+    with module_path.open("rb") as handle:
+        os.fsync(handle.fileno())
     runner = recovery_dir / "run_guard.py"
     runner.write_text(
         "from pathlib import Path\n"
@@ -214,6 +243,13 @@ def write_post_restart_guard(recovery_dir: Path) -> Path:
         encoding="utf-8",
     )
     runner.chmod(0o700)
+    with runner.open("rb") as handle:
+        os.fsync(handle.fileno())
+    dir_fd = os.open(recovery_dir, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
     return runner
 
 
@@ -290,10 +326,14 @@ def guard_pending_app_update(
         return {"ok": True, "state": "health_confirmed"}
     if payload.get("state") == "rolled_back_by_guard":
         return {"ok": True, "state": "rolled_back_by_guard"}
-    if payload.get("state") != "awaiting_restart_health":
+    if payload.get("state") not in {"awaiting_restart_health", "installing"}:
         return {"ok": False, "state": "invalid_pending_state"}
 
     wait_s = float(timeout_s if timeout_s is not None else payload.get("health_timeout_s", 180))
+    if timeout_s is None and payload.get("state") == "installing":
+        # Marker predates mutation: allow install time on top of the
+        # post-restart health window before rolling back.
+        wait_s += 600.0
     deadline = time.monotonic() + max(0.0, wait_s)
     while time.monotonic() < deadline:
         time.sleep(max(0.05, poll_s))
@@ -310,7 +350,7 @@ def guard_pending_app_update(
         return {"ok": True, "state": "marker_missing"}
     if payload.get("state") == "health_confirmed":
         return {"ok": True, "state": "health_confirmed"}
-    if payload.get("state") != "awaiting_restart_health":
+    if payload.get("state") not in {"awaiting_restart_health", "installing"}:
         return {"ok": False, "state": "invalid_pending_state"}
 
     marker_repo = pending_path.parent.parent.resolve()
@@ -399,12 +439,25 @@ def restore_previous_app_release(repo: Path, artifact: dict | None = None) -> di
 
     restored_files = 0
     for source in previous.rglob("*"):
+        if source.is_symlink():
+            raise RuntimeError(f"rollback_source_symlink_refused:{source.relative_to(previous)}")
         if not source.is_file():
             continue
         rel = source.relative_to(previous)
         destination = repo / rel
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        # Atomic per-file restore + readback hash: power loss mid-restore
+        # leaves either the old or the restored file, never a torn copy,
+        # and success is only reported for verified bytes (fund 10).
+        tmp = destination.with_name(f".{destination.name}.rollback-tmp-{os.getpid()}")
+        shutil.copy2(source, tmp)
+        with tmp.open("rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(tmp, destination)
+        src_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        dst_hash = hashlib.sha256(destination.read_bytes()).hexdigest()
+        if src_hash != dst_hash:
+            raise RuntimeError(f"rollback_readback_mismatch:{rel}")
         restored_files += 1
 
     receipt_path = repo / "edge" / ".timelapse-release.json"

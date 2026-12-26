@@ -417,11 +417,20 @@ def test_edge_installer_writes_verified_receipt_before_post_restart_health_gate(
     assert "backup_receipt = backup / \"edge\" / receipt_path.name" in install_block
     assert 'restore_previous_app_release(repo, artifact)' in install_block
 
-    receipt_i = install_block.index('persisted_receipt =')
+    # Durable rollback (GO review 2026-12-13, fund 10): backup, pending
+    # marker and trusted guard must exist BEFORE any candidate file is
+    # installed, so a power loss mid-install is recovered at boot. The
+    # verified receipt is then read back, the marker is promoted to
+    # awaiting-restart, and only then is the agent restarted.
+    backup_i = install_block.index('rollback_ready = True')
     pending_i = install_block.index('write_pending_app_update(')
     guard_i = install_block.index('write_post_restart_guard(')
+    install_i = install_block.index('_shutil.copy2(source, dest)')
+    receipt_i = install_block.index('persisted_receipt =')
+    awaiting_i = install_block.index('mark_pending_app_update_awaiting_restart(pending_path)')
     restart_i = install_block.index('_sp.Popen(["systemctl", "restart", "timelapse-edge"])')
-    assert receipt_i < pending_i < guard_i < restart_i
+    assert backup_i < pending_i < guard_i < install_i < receipt_i < awaiting_i < restart_i
+    assert 'state="installing"' in install_block
     assert 'self._report_update(update_id, "deployed")' not in install_block
     assert 'awaiting_post_restart_health' in install_block
     assert 'self._report_update(update_id, "deployed", "post_restart_health_confirmed")' in reconcile_block
@@ -469,7 +478,19 @@ def test_authenticated_local_portal_can_set_date_and_time() -> None:
     assert 'async def mgmt_time_set' in service
     assert '"/mgmt/time/set"' in service
     assert "def _set_local_time" in service
-    assert '["timedatectl", "set-time"' in service
+    # Both original entry points now delegate to the same guarded setter.
+    helper = _source("edge/utils/manual_clock.py")
+    assert "from utils.manual_clock import set_manual_clock" in service
+    assert "return set_manual_clock(epoch)" in service
+    assert "ok, detail = _set_system_time_utc(utc_value.timestamp())" in service
+    assert "ok_set, detail = _set_system_time_utc(browser_epoch)" in service
+    assert 'ok, message = _set_local_time(local_time, timezone_name)' in service
+    # timedatectl fails on boards with an unreadable RTC (Edge2 2026-12-26).
+    assert '_command("date", "-u", "-s", f"@{epoch:.6f}")' in helper
+    assert '_command("busctl", "get-property", *_TIMEDATE, "NTP")' in helper
+    assert '"timedatectl", "set-time"' not in helper
+    assert 'if _ntp_active():' in helper
+    assert '_command("systemctl", "start", unit)' in helper
     assert "Ret dato og tid manuelt" in service
 
 

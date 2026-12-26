@@ -32,6 +32,7 @@ MANAGED_UNITS: tuple[str, ...] = (
     # System baseline (Edge1/Edge2 comparison 2026-10-04): previously
     # hand-installed on one Edge only, or not at all.
     "timelapse-watchdog.service",
+    "timelapse-app-update-guard.service",
     "timelapse-system-baseline.service",
     "timelapse-bt-address.service",
     "timelapse-nightly-reboot.service",
@@ -48,6 +49,7 @@ START_WHEN_CHANGED: tuple[str, ...] = (
     "timelapse-nightly-reboot.timer",
     "timelapse-timesync.timer",
     "timelapse-watchdog.service",
+    "timelapse-app-update-guard.service",
 )
 
 Runner = Callable[[list[str]], object]
