@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -214,7 +215,105 @@ def migrate_bt_address(root: Path, apply: bool = True) -> dict:
     return {"status": "changed", "address": address}
 
 
-STEPS = (("journald", journald), ("sshd", sshd), ("cron", legacy_reboot_cron), ("ramlog", ramlog_exclude),
+# Code executed or imported by root services.  The legacy image injection ran
+# `chown -R 1001:1001 /opt/timelapse` (user `timelapse`), so on Edge2
+# (2026-12-26) /opt/timelapse/edge, edge/utils and edge/scripts were owned by
+# `timelapse` while every Edge service runs as root -> that account could
+# replace code that root imports.  No Edge process writes this tree as a
+# non-root user: config.yaml, the release receipt, technician_auth.db and
+# edge/ssh are written by the root agent; sshd's AuthorizedKeysCommand runs
+# as nobody and only *reads* (its cache lives in /etc/timelapse).  Data,
+# configuration and runtime paths (/data, /etc/timelapse, /run/timelapse,
+# /var/log.hdd) are deliberately not touched.
+CODE_ROOTS = ("opt/timelapse/edge", "opt/timelapse/venv", "opt/timelapse/bin",
+              "opt/timelapse/deploy", "opt/timelapse/ai-sdk", "opt/timelapse/models",
+              "opt/timelapse/ca")
+_EXAMPLES = 5
+
+
+def code_ownership(root: Path, apply: bool = True) -> dict:
+    """Make root-executed code root-owned and not group/other-writable.
+
+    Targeted, not a blind recursive chown: only directories and regular files
+    under CODE_ROOTS (plus the /opt/timelapse directory itself, non-recursive)
+    are considered; symlinks are never followed or changed; the walk stays on
+    the filesystem of each root; sockets/fifos/devices are skipped.  Ownership
+    becomes root:root only where it is not already, and only the group/other
+    write bits are removed -- read/execute permissions are never widened or
+    narrowed, so readers such as AuthorizedKeysCommand (nobody) keep working.
+    """
+    counts = {"examined": 0, "owner_fixed": 0, "mode_fixed": 0,
+              "skipped_symlinks": 0, "skipped_special": 0, "skipped_other_fs": 0}
+    examples: list[str] = []
+
+    def fix(path: Path, st: os.stat_result) -> None:
+        counts["examined"] += 1
+        wrong_owner = st.st_uid != 0 or st.st_gid != 0
+        wrong_mode = bool(st.st_mode & 0o022)
+        if not (wrong_owner or wrong_mode):
+            return
+        if len(examples) < _EXAMPLES:
+            examples.append(f"{path} uid={st.st_uid} gid={st.st_gid} mode={oct(st.st_mode & 0o7777)}")
+        if wrong_owner:
+            counts["owner_fixed"] += 1
+            if apply:
+                os.chown(path, 0, 0, follow_symlinks=False)
+        if wrong_mode:
+            counts["mode_fixed"] += 1
+            if apply:
+                # chown may clear setuid/setgid bits; re-read before masking.
+                os.chmod(path, (os.lstat(path).st_mode & 0o7777) & ~0o022)
+
+    def consider(path: Path, top_dev: int | None) -> tuple[bool, os.stat_result | None]:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            counts["skipped_symlinks"] += 1
+            return False, None
+        if top_dev is not None and st.st_dev != top_dev:
+            counts["skipped_other_fs"] += 1
+            return False, None
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            counts["skipped_special"] += 1
+            return False, None
+        return True, st
+
+    base = root / "opt" / "timelapse"
+    if base.is_dir() and not base.is_symlink():
+        ok, st = consider(base, None)
+        if ok:
+            fix(base, st)
+    for rel in CODE_ROOTS:
+        top = root / rel
+        if not os.path.lexists(top):
+            continue
+        ok, top_st = consider(top, None)
+        if not ok:
+            continue
+        fix(top, top_st)
+        if not stat.S_ISDIR(top_st.st_mode):
+            continue
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            keep = []
+            for name in dirnames:
+                child = Path(dirpath) / name
+                ok, st = consider(child, top_st.st_dev)
+                if ok:
+                    fix(child, st)
+                    keep.append(name)
+            dirnames[:] = keep
+            for name in filenames:
+                child = Path(dirpath) / name
+                ok, st = consider(child, top_st.st_dev)
+                if ok:
+                    fix(child, st)
+    changed = counts["owner_fixed"] or counts["mode_fixed"]
+    return {"status": "changed" if changed else "ok", **counts, "examples": examples}
+
+
+# code_ownership runs first: the agent restarts this unit after copying a
+# release and before it restarts the root TOTP/management services.
+STEPS = (("code_ownership", code_ownership), ("journald", journald), ("sshd", sshd),
+         ("cron", legacy_reboot_cron), ("ramlog", ramlog_exclude),
          ("wake", wake_account), ("bt_address", migrate_bt_address))
 
 
