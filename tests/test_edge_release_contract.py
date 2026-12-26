@@ -469,7 +469,16 @@ def test_authenticated_local_portal_can_set_date_and_time() -> None:
     assert 'async def mgmt_time_set' in service
     assert '"/mgmt/time/set"' in service
     assert "def _set_local_time" in service
-    assert '["timedatectl", "set-time"' in service
+    # Both original entry points now delegate to the same guarded setter.
+    helper = _source("edge/utils/manual_clock.py")
+    assert "from utils.manual_clock import set_manual_clock" in service
+    assert "return set_manual_clock(epoch)" in service
+    assert "ok, detail = _set_system_time_utc(utc_value.timestamp())" in service
+    assert "ok_set, detail = _set_system_time_utc(browser_epoch)" in service
+    assert 'ok, message = _set_local_time(local_time, timezone_name)' in service
+    assert '_command("timedatectl", "set-time", value)' in helper
+    assert 'if _ntp_active():' in helper
+    assert '_command("systemctl", "start", unit)' in helper
     assert "Ret dato og tid manuelt" in service
 
 
