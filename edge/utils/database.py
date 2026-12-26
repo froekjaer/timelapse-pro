@@ -223,7 +223,9 @@ class EdgeDatabase:
                 PRIMARY KEY (capture_id, target)
             )
         """)
-        # NOTE (phase-1 dataloss fix): a previous migration ran on every
+        # NOTE (phase-1 dataloss fix; Edge NO-GO/GO review 2026-12-13, fund 1):
+        # uploaded_secondary is the customer-SFTP delivery flag. A previous
+        # migration ran on every
         # startup and set uploaded_secondary=1 wherever the primary upload
         # had succeeded. That silently marked customer-SFTP deliveries as
         # done without any SFTP receipt, after which local retention could

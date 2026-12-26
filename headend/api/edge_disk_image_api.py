@@ -362,13 +362,31 @@ def _run_edge_disk_image_build(
                 local_mgmt_key_pem=_local_tls["private_key_pem"],
                 edge_local_ca_pem=_local_tls["ca_certificate_pem"],
                 expected_device_id=_resolved_device_id,
+                # Bind injection to the exact signed rootfs build and
+                # carry version/Git provenance into the flashable manifest.
+                expected_rootfs_sha256=result["sha256"],
+                expected_rootfs_target=target,
+                version=result.get("version", ""),
+                source_commit=result.get("source_commit", ""),
+                source_branch=result.get("source_branch", ""),
             )
-            # Merge injection-resultater ind i result
+            # Merge injection-resultater ind i result. GO gate (2026-12-13,
+            # fund 2): the registered artifact MUST be the flashable
+            # image's own signed manifest/signature/SBOM -- previously the
+            # rootfs manifest+signature were registered against the
+            # flashable filename/sha256, so the signature did not cover
+            # the image that gets flashed.
             result.update({
+                "artifact_id":       inject_result["artifact_id"],
                 "filename":          inject_result["filename"],
                 "output_path":       inject_result["output_path"],
                 "sha256":            inject_result["sha256"],
                 "size_bytes":        inject_result["size_bytes"],
+                "manifest_path":     inject_result["manifest_path"],
+                "signature":         inject_result["signature"],
+                "signed_by":         inject_result["signed_by"],
+                "sbom_os_count":     inject_result.get("sbom_os_count", 0),
+                "sbom_venv_count":   0,
                 "token_baked_in":    inject_result["token_baked_in"],
                 "flash_instructions": inject_result["flash_instructions"],
                 "mode":              "flashable",
@@ -387,8 +405,8 @@ def _run_edge_disk_image_build(
             artifact = UpdateArtifact(
                 artifact_id=result["artifact_id"],
                 artifact_type=result.get("artifact_type", "edge_disk_image"),
-                version=result.get("created_at", created_at.isoformat()),
-                source_commit=_git_text(["rev-parse", "HEAD"]) or "unknown",
+                version=result.get("version") or result.get("created_at", created_at.isoformat()),
+                source_commit=result.get("source_commit") or _git_text(["rev-parse", "HEAD"]) or "unknown",
                 source_ref=_git_text(["rev-parse", "--abbrev-ref", "HEAD"]) or "main",
                 filename=result["filename"],
                 storage_path=result["output_path"],
