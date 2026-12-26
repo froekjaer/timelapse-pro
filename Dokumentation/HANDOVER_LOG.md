@@ -29,6 +29,33 @@
 
 ## Log
 
+### Handover 2026-12-26 — fra Claude til Peter/ChatGPT/Codex: PR #332 færdiggjort med fælles tidslås (ingen merge/installation)
+
+- **Hvad er gjort:** Videreført på den eksisterende branch `chatgpt/fix-edge-manual-clock-20261226` (PR #332). ChatGPT's rettelse i `edge/utils/manual_clock.py` er bevaret uændret i logik og kører nu under en fælles proceslås (`flock` på `/run/timelapse-time.lock`). Samme lås tages af `edge/scripts/sync-time.sh` før enhver urændring (`date -s`, `chronyc offline/online/makestep`, `chronyd -q`). Det lukker vinduet, hvor 6-minutters-timeren kunne stille uret, mens teknikerens rettelse havde chrony/timesyncd midlertidigt stoppet.
+- **Adfærd:**
+  - Er låsen optaget eller ubrugelig, afvises den manuelle rettelse uden ændringer, med beskeden "prøv igen om et øjeblik".
+  - Er låsen optaget, når timeren kører, springer timeren den kørsel over (exit 0, logget).
+  - Peger låsestien på et symlink, afvises det begge steder.
+  - Mangler `flock`, kører timeren videre med en advarsel, så tidssynk ikke slås fra.
+  - `edge/utils/manual_clock.py` er registreret som root-runtime-fil. En signeret opdatering af kun den fil chowner den derfor til root og genstarter TOTP.
+- **Bevaret:** MFA/TOTP-login, anti-replay, GPS → valgfri NTP → Headend HTTPS-rækkefølge, boot-politik for tidsdæmoner.
+- **Verifikation:**
+  - 30/30 målrettede tests, stabile over 3 gentagelser.
+  - 80/80 i relaterede suiter som ikke-root.
+  - Mutationstest: uden lås på henholdsvis Python- eller shell-siden fejler 3 tests hver.
+  - Fuld CI-ækvivalent suite: 1.818 bestået, 11 sprunget over, 3 fejlet. De 3 er de samme root-sandbox-fejl som på main.
+  - `git merge-tree` viser ingen konflikt mod #327 og #328.
+- **Hvad mangler / næste skridt:**
+  1. Uafhængigt review og grøn CI på PR #332.
+  2. Kontrolleret Edge2-labtest under den eksisterende gate: manuel rettelse fra iPhone, mens timeren er aktiv; offline-drift; gen-synk; frisk normalt login.
+  3. Live GRC, lokale worktrees og deploykandidater er ikke afstemt fra denne session.
+- **Filer rørt:** `edge/utils/manual_clock.py`, `edge/scripts/sync-time.sh`, `edge/agent.py`, `tests/test_edge_manual_clock.py`, `tests/test_edge_time_lock.py` (ny), `Dokumentation/PAKKE_SPOR_REGISTER.md`, `Dokumentation/HANDOVER_LOG.md`.
+- **Risici / pas på:**
+  - Rettelsen er ikke runtime-verificeret på en rigtig Edge.
+  - `set_manual_clock` er synkron og kan holde TOTP-requesten i op til ca. 30 sekunders låseventetid plus systemctl/timedatectl-timeouts.
+  - Samme ejerskabs- og genstartshul findes stadig for `edge/totp_login_guard.py` og `edge/camera/service_stream.py`. Det er registreret som rest, ikke rettet.
+  - Ingen merge, installation eller produktions-GO.
+
 ### Handover 2026-12-26 — ChatGPT: repair candidate for existing Edge browser-clock correction
 
 - Recovered original merged #269 and active source on `main@6bc476c8529be76a8aeccdc7d62578fe88dd8bc6`. Both existing setters bypassed coordination with automatic time service; the older route tests mocked the setter itself.
