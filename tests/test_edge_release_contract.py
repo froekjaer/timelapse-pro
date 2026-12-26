@@ -417,11 +417,20 @@ def test_edge_installer_writes_verified_receipt_before_post_restart_health_gate(
     assert "backup_receipt = backup / \"edge\" / receipt_path.name" in install_block
     assert 'restore_previous_app_release(repo, artifact)' in install_block
 
-    receipt_i = install_block.index('persisted_receipt =')
+    # Durable rollback (GO review 2026-12-13, fund 10): backup, pending
+    # marker and trusted guard must exist BEFORE any candidate file is
+    # installed, so a power loss mid-install is recovered at boot. The
+    # verified receipt is then read back, the marker is promoted to
+    # awaiting-restart, and only then is the agent restarted.
+    backup_i = install_block.index('rollback_ready = True')
     pending_i = install_block.index('write_pending_app_update(')
     guard_i = install_block.index('write_post_restart_guard(')
+    install_i = install_block.index('_shutil.copy2(source, dest)')
+    receipt_i = install_block.index('persisted_receipt =')
+    awaiting_i = install_block.index('mark_pending_app_update_awaiting_restart(pending_path)')
     restart_i = install_block.index('_sp.Popen(["systemctl", "restart", "timelapse-edge"])')
-    assert receipt_i < pending_i < guard_i < restart_i
+    assert backup_i < pending_i < guard_i < install_i < receipt_i < awaiting_i < restart_i
+    assert 'state="installing"' in install_block
     assert 'self._report_update(update_id, "deployed")' not in install_block
     assert 'awaiting_post_restart_health' in install_block
     assert 'self._report_update(update_id, "deployed", "post_restart_health_confirmed")' in reconcile_block

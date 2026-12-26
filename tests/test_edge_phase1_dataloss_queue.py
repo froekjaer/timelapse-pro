@@ -44,7 +44,15 @@ buffer_mod = _load("phase1_buffer", "edge/capture/buffer.py")
 EdgeDatabase = db_mod.EdgeDatabase
 
 
+_STUB_SAVED: dict = {}
+
+
 def _stub_module(name: str, **attrs):
+    # Remember what was there so the stubs can be removed again once the
+    # agent module has bound its imports; leaving non-package stubs such as
+    # ``utils`` in sys.modules breaks later test modules that import real
+    # submodules (e.g. ``utils.manual_clock``).
+    _STUB_SAVED.setdefault(name, sys.modules.get(name))
     mod = types.ModuleType(name)
     for key, value in attrs.items():
         setattr(mod, key, value)
@@ -71,6 +79,7 @@ _stub_module(
     "update_lifecycle",
     cleanup_pending_app_update=lambda *a, **k: None,
     load_pending_app_update=lambda *a, **k: None,
+    mark_pending_app_update_awaiting_restart=lambda *a, **k: None,
     mark_pending_app_update_health_confirmed=lambda *a, **k: None,
     pending_app_update_path=lambda *a, **k: None,
     release_receipt_matches_artifact=lambda *a, **k: None,
@@ -81,6 +90,11 @@ _stub_module(
 _stub_module("tunnel.ssh_manager", SshTunnelManager=object)
 _stub_module("utils.database", EdgeDatabase=EdgeDatabase)
 agent_mod = _load("phase1_agent", "edge/agent.py")
+for _name, _orig in _STUB_SAVED.items():
+    if _orig is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _orig
 
 
 class _Base(unittest.TestCase):
