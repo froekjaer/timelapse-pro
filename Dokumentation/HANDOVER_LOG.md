@@ -29,6 +29,32 @@
 
 ## Log
 
+### Handover 2026-12-26 12:00 — fra Claude til Peter/ChatGPT/Codex: PR #332 rettet for RTC-fejl, root-ejerskab, signeret lab.6 godkendt til Edge2
+
+- **Mandat:** Peter GO 2026-12-26: ret PR #332, verificér Edge2-identitet, manuel tidsrettelse, komplet signeret lab-release (ingen løse filer), afhjælp root-ejerskab, kontrolleret Edge2-installation. Ingen ændringer på Edge1, ingen produktion.
+- **Live-fund på Edge2 (TL-043EB9E72EFD, læst via Headend-tunnelterminal):**
+  - Kørte `v2.8.1-lab.68` (`f996c5c`, 2026-10-14), ikke lab.5.
+  - Uret stod på 2026-11-14. lab.68's `sync-time.sh` fandt ingen Headend-tidskilde ("Ingen HTTPS Headend-tidskilde konfigureret"), GPS havde intet fix, og chrony havde ingen kilde ("503 No such source"). `fake-hwclock` gendannede den forkerte tid ved hver boot.
+  - `timedatectl` fejler på kortet ("Failed to read RTC", og `show --property=NTP` gav rc=1). PR #332's første version ville derfor have afvist enhver rettelse. `busctl get-property … NTP` virker.
+  - `/opt/timelapse/edge`, `utils` og `scripts` (i alt 2.927 elementer inkl. `venv`) ejedes af `timelapse` (uid 1001, fra image-injektionens `chown -R`), mens alle Edge-services kører som root.
+  - **Identitet:** `config.yaml`, CMDB (værtsnavn `tl-modbaggarddlvc`, version `f996c5c`), tunnelport 2204 og nøglekommentaren `timelapse-edge-TL-043EB9E72EFD` stemmer overens. Enhedens signeringsnøgle har fingeraftryk `4adba2e0…` (oprettet 2026-08-06 12:37 UTC, ti minutter efter zero-touch-genregistreringen). Den er **ikke registreret i Headend**, som kun har `1df8195a…` (sidst brugt 2026-08-06). Peter besluttede at fortsætte labtesten og registrere fundet (nyt fund: gentilmelding af Edge2-signeringsnøgle).
+- **Kode (branch `chatgpt/fix-edge-manual-clock-20261226`, head `fddcfa2`):**
+  - `c560cc0`: `busctl` NTP-læsning og `date -u -s`. Lås, read-back og NTP-guard er uændrede, og der er 7 RTC-regressionstests.
+  - `91bdaf4` og `fddcfa2`: nyt første baseline-trin `code_ownership`. Det gør målrettet root:root og fjerner g+w/o+w i kodestier. Symlinks og andre filsystemer springes over. `/data`, `/etc/timelapse` og `/run/timelapse` røres ikke. Den installerede lab.68-agent genstarter baseline efter kopiering og før TOTP.
+  - Fuld suite: 1.833 bestået. De 3 kendte root-sandbox-fejl går igen. CI er grøn.
+- **Live-handlinger på Edge2** (Peter tastede selv sudo; læsninger ellers uden sudo):
+  - Uret er sat til korrekt UTC med `sudo date -u -s @1798281695`. Restafvigelse ≤ ca. 11 s. Edge2 gik derefter online i Headend.
+  - `fake-hwclock save` blev ikke udført, fordi sudo-cachen blev ugyldig ved tidsspringet. Pakkens timevise cron gemmer selv.
+- **Release:**
+  - Tag `v2.9.1-lab.6` på `fddcfa2` er signeret af Peter på Mac Mini'en med RSA-nøglen `EE347E3F…C2A03552` (samme som lab.1–5) via loopback-pinentry i en `/tmp`-klon, fordi TCC blokerer `~/projects` over SSH. Tagget er pushet via SSH-adressen.
+  - Headend katalogiserede artefaktet `TL-ART-20261226-fddcfa291722` (143 filer, manifest signeret af `…F75C248F694C097F`). Nøglefilerne er verificeret byte for byte mod `fddcfa2`.
+  - Kandidat **#556 (Edge2) er godkendt**. **#557 (Edge1) er bevidst urørt og står som afventende.**
+- **Næste:** følg #556 til deployed/rolled_back. Verificér ejerskab, TOTP-import, tidssynk med Headend-fallback, lås og rollback-receipt. Derefter Peters iPhone-test (tidsrettelse og MFA-login).
+- **Risici / pas på:**
+  - Edge2 springer fra lab.68 til main-basen, så der er mange ændringer på én gang. Automatisk rollback er tilgængelig (`prev` og recovery-mappe findes, 58 GB fri).
+  - Godkend ikke #557 som en del af dette spor.
+  - Signeringsnøglefundet og `timelapse`-ejerskabet på Edge1 skal behandles separat.
+
 ### Handover 2026-12-26 — fra Claude til Peter/ChatGPT/Codex: PR #332 færdiggjort med fælles tidslås (ingen merge/installation)
 
 - **Hvad er gjort:** Videreført på den eksisterende branch `chatgpt/fix-edge-manual-clock-20261226` (PR #332). ChatGPT's rettelse i `edge/utils/manual_clock.py` er bevaret uændret i logik og kører nu under en fælles proceslås (`flock` på `/run/timelapse-time.lock`). Samme lås tages af `edge/scripts/sync-time.sh` før enhver urændring (`date -s`, `chronyc offline/online/makestep`, `chronyd -q`). Det lukker vinduet, hvor 6-minutters-timeren kunne stille uret, mens teknikerens rettelse havde chrony/timesyncd midlertidigt stoppet.
