@@ -39,6 +39,18 @@ tiden — se PR'en for den aktuelt gældende SHA, ikke kun tallet her.
 - **Next action / owner:** Peter/coordinator: independent review and CI on PR #332; then controlled Edge2 lab test under the existing gate (manual correction from iPhone while timer active, offline drift, re-sync, fresh normal login). No production GO.
 - **Follow-up:** On actual test evidence, not polling alone.
 
+### `claude/edge-dataloss-integrity-20261226` — konsolidering af #327 og #328 (Edge NO-GO/GO review 2026-12-13)
+
+- **Mandat/session:** Peter, 2026-12-26 ("lad os få løst de fejl der er"). Claude samler de to parallelle Edge-spor til ét reviewbart spor. Ingen merge, ingen installation, Edge1 urørt.
+- **Formål/scope:** Ingen ny kapabilitet. #327 (`1569100`, dataloss/kø) og #328 (`f43ff67`, image-integritet, provisionering, watchdog, holdbar rollback) flettes uændret ind på toppen af #332 (`7b5a9f0`), som Ubuntu 22.04-Edges kræver (Python 3.10). Begge kilde-PR'er bevares, indtil Peter beslutter disposition.
+- **Konfliktløsning:** `edge/utils/database.py`: begge spor fjerner samme startup-UPDATE (fund 1). #327's `upload_retry_state` bevares, og de to noter flettes. `inject_edge_image.py` fletter rent med #333 (verificeret ved prøvefletning, 43/43 relaterede tests).
+- **Testafstemning:** #327-testen stubber nu `mark_pending_app_update_awaiting_restart` og genskaber `sys.modules` efter indlæsning, fordi stubben `utils` uden pakke brød `utils.manual_clock`. Ordenskontrakten i `test_edge_release_contract.py` beskriver nu #328's holdbare rollback-rækkefølge; den gamle assertion fejlede også på #328 alene.
+- **Evidens 2026-12-26:** fuld CI-ækvivalent suite 1.870 bestået / 11 skippet / 3 fejlet (de kendte root-sandbox-fejl i `bootstrap_cli_permission_fallback`, som består som non-root). Edge-suiterne bestod 78/78 på ægte CPython 3.10.20, og 3.10-import-smoke er OK. Head: `499e117` (se PR).
+- **Mangler:** NO-GO review-dokumentet fra 2026-12-13 ligger ikke i repoet; fundnumrene (fund 1/10 m.fl.) er kun kendt fra kode og PR-tekst. Fuldt image-build og first-boot er ikke testet. Soak-test på Edge2 er ikke udført.
+- **Soak-plan (Edge2, LAB, kræver Peters GO til signeret lab-tag):** 24–72 timer med kontinuerlig optagelse; 3 strømafbrydelser midt i upload; 2 genstarter af `timelapse-edge` under kø; mindst 2 timer offline til både Headend og kunde-SFTP; en strømafbrydelse under app-update (rollback-guard). Accept: billedoptælling Edge = Headend = SFTP-kvitteringer, 0 manglende, 0 dubletter, ingen sletning af ikke-leverede billeder, og rollback-guarden genstarter efter boot.
+- **Disposition:** Draft. Erstatter #327/#328 først efter review og Peters beslutning. Merge-rækkefølge: #332 → #333 → dette spor.
+- **Krydsrepo:** Ingen identificeret.
+
 ### `codex/headend-reboot-alert-integrity` — én planlagt reboot og sandfærdige SIEM-notifikationer
 
 - **Mandat/session:** Codex, 2026-11-11, efter Peters konkrete reboot-relaterede CRITICAL/WARNING-alarmer og tidligere krav om alarmfri, annonceret Headend-reboot.

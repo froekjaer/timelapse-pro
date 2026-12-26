@@ -4,7 +4,14 @@
 > er flyttet til `HANDOVER_LOG_ARKIV_2026-06-28_til_2026-07-07.md` ved rotationen 2026-07-18
 > (godkendt af Peter, jf. Claude_QA_Review_2026-07-17.md §2.4). Fuld prærotations-kopi:
 > `Gamle versioner/HANDOVER_LOG_pre-rotation_2026-07-18.md`. Nye entries indsættes KUN under
-> `## Log` nedenfor, nyeste øverst, med `### Handover`-overskrift jf. skabelonen.
+> `## Log`
+### 2026-12-26 23:55 — Claude: #327 + #328 konsolideret på `claude/edge-dataloss-integrity-20261226`
+
+- Base: #332-head `7b5a9f0`. #327 og #328 er flettet ind uden ændringer i produktkoden. Den eneste kodekonflikt (`edge/utils/database.py`) er løst ved at bevare #327's retry-tabel.
+- Testafstemning i to filer (se PAKKE_SPOR_REGISTER). Fuld suite: 1.870 bestået, kun de 3 kendte root-sandbox-fejl. Edge-tests bestod på Python 3.10.
+- #333 fletter rent ind i dette spor; kun dokumentationsfilerne konflikter.
+- **Næste:** review og CI; NO-GO review-dokumentet fra 2026-12-13 skal ind i repoet (ChatGPT/Peter); Peters GO til signeret lab-tag og soak-test på Edge2 efter planen i registret. Ingen merge, ingen Edge1.
+ nedenfor, nyeste øverst, med `### Handover`-overskrift jf. skabelonen.
 
 ## Medarbejdere og samarbejdspartnere
 
