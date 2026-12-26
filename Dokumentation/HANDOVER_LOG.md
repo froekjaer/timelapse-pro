@@ -29,6 +29,14 @@
 
 ## Log
 
+### Handover 2026-12-26 — ChatGPT: repair candidate for existing Edge browser-clock correction
+
+- Recovered original merged #269 and active source on `main@6bc476c8529be76a8aeccdc7d62578fe88dd8bc6`. Both existing setters bypassed coordination with automatic time service; the older route tests mocked the setter itself.
+- Isolated branch `chatgpt/fix-edge-manual-clock-20261226` unifies both setters via a bounded helper; it stops only running known time daemons without disabling their boot configuration, verifies manual runtime state, sets UTC, checks read-back and restores/verifies original time services even on an error. No login policy, TOTP, replay, TLS, NTP/GPS fallback or deployment changes.
+- Local evidence: 12/12 command-model regression tests and Python compile pass; original file matched Git blob SHA `3be18f6957f50dff9b260c5cd30cf8560f08def6`. No real clock or service changed. Full CI, independent review, actual Edge2 systemd/time-sync timer behavior, original service policy and real iPhone recovery/normal login remain unverified. Local worktrees, live GRC and deployment candidates could not be inspected; see package register for gating.
+- No merge, installation, signed-release rollout or production GO. Next: review/CI, reconcile the local/live evidence, and obtain the applicable controlled Edge2 lab test authorization.
+
+
 ### Handover 2026-11-11 14:58 — Codex: PR #325 merged og reboot-/SIEM-rettelse deployet på Headend uden OS-reboot
 
 - **Merge/CI:** PR #325 blev merged som `8a52f03b2c928dc52e0c8832e576da6db04a92e4` efter grøn Python Syntax Check og Web UI Build Check. Lokal gate: 29/29 SIEM-, maintenance- og architecture-ratchet-tests; Codex Security scan `70c2c347-ec89-41d7-888e-2bb6d6826801` completed med fuld scoped coverage og 0 fund.

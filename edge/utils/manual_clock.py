@@ -1,0 +1,116 @@
+"""Temporarily put the Edge clock in manual mode without changing boot policy.
+
+Only callers that have already authorized a clock correction may use this
+helper. Stop the actual running time daemons, rather than disable/enable NTP
+globally (which may select a different daemon or change its boot policy).
+"""
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+
+log = logging.getLogger("totp")
+_TIME_LOCK = threading.Lock()
+_TIME_UNITS = ("chrony.service", "systemd-timesyncd.service")
+_READBACK_TOLERANCE_S = 5.0
+
+
+def _command(*args: str) -> str:
+    result = subprocess.run(list(args), capture_output=True, text=True,
+                            timeout=15, check=False)
+    if result.returncode:
+        raise RuntimeError(f"{args[0]} {args[1]}: {result.stderr.strip() or 'failed'}")
+    return result.stdout.strip()
+
+
+def _unit_state(unit: str) -> tuple[str, str]:
+    # The optional daemon may not be installed. An unknown or transitional
+    # state is not silently interpreted as stopped.
+    result = subprocess.run(
+        ["systemctl", "show", unit, "--property=LoadState", "--property=ActiveState"],
+        capture_output=True, text=True, timeout=5, check=False)
+    props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    load, active = props.get("LoadState"), props.get("ActiveState")
+    if load in ("not-found", "masked") and active == "inactive":
+        return load, active
+    if result.returncode or load != "loaded" or active not in ("active", "inactive", "failed"):
+        raise RuntimeError(f"Unable to establish stable time service state for {unit}")
+    return load, active
+
+
+def _ntp_active() -> bool:
+    # NTP is active/enabled at runtime, whereas NTPSynchronized describes
+    # whether the clock has actually acquired synchronization.
+    value = _command("timedatectl", "show", "--property=NTP", "--value")
+    if value not in ("yes", "no"):
+        raise RuntimeError("Unable to establish automatic time state")
+    return value == "yes"
+
+
+def set_manual_clock(epoch: float) -> tuple[bool, str]:
+    """Set UTC, read it back, and restore only the services we stopped.
+
+    No persistent enable/disable, changes to time-source configuration, or
+    authentication/session changes. Unknown automatic time services fail
+    closed. A failure to restore an original time daemon is not success.
+    """
+    try:
+        value = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError, OSError) as exc:
+        return False, f"Ugyldig tid: {exc}"
+
+    with _TIME_LOCK:
+        restore = []
+        errors = []
+        original_ntp = None
+        clock_set_at = None
+        try:
+            original_ntp = _ntp_active()
+            # Inspect every known daemon before making any change. Never stop
+            # an unknown unit based solely on a user's request.
+            states = {unit: _unit_state(unit) for unit in _TIME_UNITS}
+            for unit, (_, active) in states.items():
+                if active == "active":
+                    # Register restoration before stop: a command can time
+                    # out after systemd has already accepted the operation.
+                    restore.append(unit)
+                    _command("systemctl", "stop", unit)
+                    if _unit_state(unit)[1] != "inactive":
+                        raise RuntimeError(f"Time service did not stop: {unit}")
+            if _ntp_active():
+                raise RuntimeError("Automatic time remains active; manual clock change refused")
+            clock_set_at = time.monotonic()
+            _command("timedatectl", "set-time", value)
+            if abs(time.time() - (epoch + time.monotonic() - clock_set_at)) > _READBACK_TOLERANCE_S:
+                raise RuntimeError("Clock read-back does not match requested UTC")
+        except Exception as exc:
+            errors.append(str(exc))
+        finally:
+            # Attempt every restoration, even if an earlier one failed.
+            for unit in reversed(restore):
+                try:
+                    _command("systemctl", "start", unit)
+                    if _unit_state(unit)[1] != "active":
+                        raise RuntimeError(f"Time service did not restart: {unit}")
+                except Exception as exc:
+                    errors.append(f"Restoration failed for {unit}: {exc}")
+            if original_ntp is not None:
+                try:
+                    if _ntp_active() != original_ntp:
+                        errors.append("Original automatic time state was not restored")
+                except Exception as exc:
+                    errors.append(f"Cannot verify restored automatic time state: {exc}")
+        if not errors and clock_set_at is not None:
+            # A stale source could undo the new clock immediately on restart.
+            if abs(time.time() - (epoch + time.monotonic() - clock_set_at)) > _READBACK_TOLERANCE_S:
+                errors.append("Clock no longer matches requested UTC after restoration")
+        if errors:
+            detail = "; ".join(errors)
+            log.error("Manual Edge clock correction failed: %s", detail)
+            return False, detail
+        log.info("Manual Edge clock correction verified; restored time services: %s",
+                 ", ".join(restore) or "none")
+        return True, value

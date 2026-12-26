@@ -24,6 +24,18 @@ i sektionen) og er ikke længere et åbent spor. Base/head-SHA'er er hentet fris
 2026-09-13T10:58Z; #214's SHA er opdateret efter rebase 2026-09-13T~15:10Z. SHA'er ældes med
 tiden — se PR'en for den aktuelt gældende SHA, ikke kun tallet her.
 
+### `chatgpt/fix-edge-manual-clock-20261226` — existing Edge local clock recovery repair (PR #269 follow-up)
+
+- **Mandate/session:** Peter, 2026-12-25/26, P0 repair of the existing iPhone/browser clock correction; no new recovery capability. ChatGPT prepares the isolated candidate.
+- **Scope/invariants:** Both existing clock setters use one helper. Temporarily stop only known running time daemons and verify automatic time is no longer active; set UTC, verify read-back, restart the original daemons and verify restoration. Preserve persistent boot/time-source configuration, login authorization, anti-replay, rate limits and normal session handling.
+- **Base/head:** `main@6bc476c8529be76a8aeccdc7d62578fe88dd8bc6`; candidate branch above. Draft review only.
+- **Reconciliation:** Original #269 is merged and retained. Remote branches, open PRs, file commit history and #328 changed files inspected; no competing clock-recovery patch identified in that evidence. Local interactive worktrees, live GRC records and deployment candidates were not inspectable from this session; reconcile those before integration/installation. No production modification.
+- **Review/evidence:** 12/12 isolated command-model tests and Python syntax checks passed, including automatic-time-active but unsynchronized, chrony/timesyncd policy preservation, manual mode, missing/masked unit, failed setting, failed or timed-out service operation, and read-back failure. Existing full login regression/CI and actual Edge2 service-state, device-clock, iPhone login and subsequent normal login tests remain required.
+- **Disposition:** Review candidate only; not merged, deployed or runtime-accepted. No changes to GPS/NTP fallback, release policy or credentials. Actual systemd/chrony behavior and interference by the existing time-sync timer require controlled lab validation.
+- **Cross-repository/publication:** No additional impact identified for this isolated TimeLapse-specific implementation: candidate touches only local Edge clock helper, the existing service callers, local tests and this repo's handover/track register. Mission Framework operational lesson is already covered by verification and capability preservation; no new competing framework rule.
+- **Next action / owner:** ChatGPT coordinates CI and independent review, plus recovery of the existing workspace access; then reconcile the unavailable local/live evidence, verify the exact Edge2 revision and seek the applicable isolated test gate before device installation. No production GO.
+- **Follow-up:** On actual test evidence, not polling alone.
+
 ### `codex/headend-reboot-alert-integrity` — én planlagt reboot og sandfærdige SIEM-notifikationer
 
 - **Mandat/session:** Codex, 2026-11-11, efter Peters konkrete reboot-relaterede CRITICAL/WARNING-alarmer og tidligere krav om alarmfri, annonceret Headend-reboot.
