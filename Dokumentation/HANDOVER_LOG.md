@@ -29,6 +29,27 @@
 
 ## Log
 
+### Handover 2026-12-26 12:25 — fra Claude til Peter/ChatGPT/Codex: v2.9.1-lab.7 deployet og verificeret på Edge2 (klar til iPhone-test)
+
+- **lab.6-rollback, årsag:** `#556` blev automatisk rullet tilbage (`post_restart_health_timeout`). Agenten crash-loopede på `ImportError: cannot import name 'UTC' from 'datetime'`, fordi `edge/headend_maintenance.py` brugte `datetime.UTC` (Python 3.11+). Edge2 kører Ubuntu 22.04 med Python 3.10, Edge1 kører 24.04 med 3.12. Det er sandsynligvis også grunden til, at Edge2 har siddet fast på lab.68 siden oktober. Rollback'en efterlod Edge2 sundt på lab.68.
+- **Rettelse `0120114`:** `timezone.utc`. Verificeret med rigtig CPython 3.10.20 og `edge/requirements.txt`: alle Edge-moduler importerer, og lab.6-koden genskaber præcis Edge2-fejlen. Ny CI-guard `tests/test_edge_python310_compat.py`. Fuld suite: 1.835 bestået (3 kendte root-sandbox-fejl). CI er grøn.
+- **Release:** `v2.9.1-lab.7` på `0120114` er signeret af Peter med `EE347E3F…C2A03552` og givet artefaktet `TL-ART-20261226-012011400689` (143 filer, nøglefiler verificeret mod commit). **#558 (Edge2) er godkendt og deployet** med `post_restart_health_confirmed`. **#559 (Edge1) er urørt og står som afventende.**
+- **Verificeret på Edge2 efter deploy:**
+  - Kvittering `v2.9.1-lab.7`/`0120114`.
+  - `timelapse-edge`, `timelapse-totp`, timesync-timeren og chrony er aktive.
+  - Nøglefilernes hashes matcher releasen.
+  - `utils/manual_clock.py` er `root:root 644`, og der er 0 ikke-root-ejede elementer under `/opt/timelapse`. `code_ownership` rettede 2.927 elementer under lab.6-forsøget, og det er bevaret efter rollback. Alle tjenester er sunde.
+  - 0 Traceback/ImportError siden start.
+  - `busctl … NTP` giver `b true`.
+  - Ny `sync-time.sh`: "GPS ikke tilgængeligt — prøver Headend-tid via HTTPS" efterfulgt af "Ur er allerede korrekt (forskel: 3s)", `Result=success`. Den fælles lås `/run/timelapse-time.lock` er oprettet og frigives.
+- **Næste:** Peters praktiske iPhone-test (normalt MFA-login, tidsrettelse via portalen og eventuelt via login-siden). Runtime-accept af PR #332 kræver den observation. Derefter review og merge af PR #332 efter governance.
+- **Åbne fund (separate spor):**
+  1. Edge2-signeringsnøglen `4adba2e0…` er ikke tilmeldt Headend (registreret `1df8195a…` stale).
+  2. `_systemd_ntp_active` i `totp-service.py` bruger stadig `timedatectl` og giver altid "ikke synkroniseret" på Edge2. Det fejler i den sikre retning.
+  3. `totp_login_guard.py`/`camera/service_stream.py` mangler i `management_runtime_paths`.
+  4. Edge1 har sandsynligvis samme `timelapse`-ejerskab. Det rettes automatisk ved dens næste release, men den er ikke rørt nu.
+  5. Image-injektionen (`inject_edge_image.py`, `chown -R 1001`) bør rettes, så nye images ikke genskaber problemet.
+
 ### Handover 2026-12-26 12:00 — fra Claude til Peter/ChatGPT/Codex: PR #332 rettet for RTC-fejl, root-ejerskab, signeret lab.6 godkendt til Edge2
 
 - **Mandat:** Peter GO 2026-12-26: ret PR #332, verificér Edge2-identitet, manuel tidsrettelse, komplet signeret lab-release (ingen løse filer), afhjælp root-ejerskab, kontrolleret Edge2-installation. Ingen ændringer på Edge1, ingen produktion.
