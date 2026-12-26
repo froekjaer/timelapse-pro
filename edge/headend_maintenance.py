@@ -1,7 +1,10 @@
 """Bounded Edge-side cache of an announced Headend maintenance window."""
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+# datetime.UTC exists only from Python 3.11; Edge2 runs Ubuntu 22.04 (3.10).
+from datetime import datetime, timedelta, timezone
+
+UTC = timezone.utc
 from pathlib import Path
 
 

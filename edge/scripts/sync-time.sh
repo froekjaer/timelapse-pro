@@ -6,12 +6,38 @@ set -euo pipefail
 
 HEADEND_URL="${TIMELAPSE_HEADEND_URL:-${HEADEND_URL:-}}"
 NTP_SERVER="${TIMELAPSE_NTP_SERVER:-${NTP_SERVER:-}}"
-LOG="/var/log.hdd/timelapse/time-sync.log"
+LOG="${TIMELAPSE_TIME_SYNC_LOG:-/var/log.hdd/timelapse/time-sync.log}"
 BOOTSTRAP_CONFIG="${TIMELAPSE_BOOTSTRAP_CONFIG:-/opt/timelapse/edge/bootstrap.yaml}"
 
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S') [time-sync] $*" | tee -a "$LOG" 2>/dev/null || echo "$*"; }
 
 mkdir -p "$(dirname "$LOG")"
+
+# Shared cross-process time lock with edge/utils/manual_clock.py (TOTP
+# technician clock correction).  The manual path temporarily stops chrony/
+# timesyncd, sets the clock, reads it back and restores the daemons; this
+# script must not step the clock, run chronyd -q or toggle chrony sources in
+# the middle of that sequence.  /run is root-only writable, so the default
+# path cannot be pre-created or redirected by an unprivileged account.
+# A busy lock skips this run (the timer retries in 6 min).  A missing flock
+# binary keeps time sync available rather than disabling it; a symlinked
+# lock path is refused.
+TIME_LOCK="${TIMELAPSE_TIME_LOCK:-/run/timelapse-time.lock}"
+TIME_LOCK_WAIT_S="${TIMELAPSE_TIME_LOCK_WAIT_S:-60}"
+FLOCK_BIN="${TIMELAPSE_FLOCK_BIN:-flock}"
+if [[ -L "$TIME_LOCK" ]]; then
+    log "FEJL: tidslås ${TIME_LOCK} er et symlink — afbryder uden tidsændring"
+    exit 1
+fi
+if command -v "$FLOCK_BIN" &>/dev/null; then
+    exec 9>>"$TIME_LOCK"
+    if ! "$FLOCK_BIN" -w "$TIME_LOCK_WAIT_S" 9; then
+        log "Manuel tidsrettelse er i gang (tidslås optaget i ${TIME_LOCK_WAIT_S}s) — springer denne kørsel over"
+        exit 0
+    fi
+else
+    log "ADVARSEL: ${FLOCK_BIN} findes ikke — tidssynk kører uden fælles proceslås"
+fi
 
 # Images already provision the authoritative Headend URL in a root-owned
 # bootstrap file.  Older images did not also duplicate that value into

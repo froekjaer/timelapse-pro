@@ -61,6 +61,7 @@ if str(EDGE_ROOT) not in sys.path:
 
 from camera.service_stream import TechnicianStreamManager
 from totp_login_guard import DEFAULT_STATE_PATH as _TOTP_STATE_DEFAULT, TotpLoginGuard
+from utils.manual_clock import set_manual_clock
 
 # Single-use codes + "last known good time" floor for the local login.
 LOGIN_GUARD = TotpLoginGuard(Path(os.getenv("TIMELAPSE_TOTP_LOGIN_STATE", str(_TOTP_STATE_DEFAULT))))
@@ -589,15 +590,7 @@ def _edge_clock_synced() -> bool:
 
 
 def _set_system_time_utc(epoch: float) -> tuple[bool, str]:
-    try:
-        value = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        result = subprocess.run(["timedatectl", "set-time", value],
-                                capture_output=True, text=True, timeout=15, check=False)
-        if result.returncode != 0:
-            return False, result.stderr.strip() or "timedatectl afviste tidsændringen"
-        return True, value
-    except Exception as exc:
-        return False, f"Kunne ikke sætte tid: {exc}"
+    return set_manual_clock(epoch)
 
 
 def _clock_block_html() -> str:
@@ -966,15 +959,9 @@ def _set_local_time(local_time: str, timezone_name: str) -> tuple[bool, str]:
         return False, f"Ugyldig dato, tid eller tidszone: {exc}"
     try:
         utc_value = localized.astimezone(timezone.utc)
-        result = subprocess.run(
-            ["timedatectl", "set-time", utc_value.strftime("%Y-%m-%d %H:%M:%S UTC")],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if result.returncode != 0:
-            return False, result.stderr.strip() or "timedatectl afviste tidsændringen"
+        ok, detail = _set_system_time_utc(utc_value.timestamp())
+        if not ok:
+            return False, detail
         log.warning("Lokal tid rettet af tekniker: %s (%s)", local_time, timezone_name)
         return True, "Dato og tid er opdateret. GPS/Headend synk kan derefter finjustere uret."
     except Exception as exc:
