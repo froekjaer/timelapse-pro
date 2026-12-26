@@ -29,6 +29,23 @@
 
 ## Log
 
+### Handover 2026-12-26 22:55 — fra Claude: image-injektor gør root-brugt kode/konfiguration root-ejet (separat PR); Edge2 INA219 aktiveret
+
+- **Image-injektor (branch `claude/fix-image-code-ownership-20261226`):**
+  - Problem: `headend/tools/inject_edge_image.py` kørte `chown -R 1001:1001` på `/opt/timelapse` og `/etc/timelapse`. Alle Edge-units kører som root, og sudo-reglen `servicetekniker NOPASSWD: /opt/timelapse/venv/bin/python3 /opt/timelapse/edge/tools/bootstrap_cli.py` kører kode fra det træ. `timelapse` kunne derfor ændre kode, som root kører, og læse 0600-hemmeligheder (`bootstrap.yaml`, `device_keys/id_ed25519`).
+  - Rettelse: de to træer bliver `root:root`, og g+w/o+w fjernes uden at følge symlinks. Læserettigheder ændres ikke, så `AuthorizedKeysCommand` (nobody) virker fortsat. `/data`, `/run/timelapse` og `/home/timelapse` bevarer 1001.
+  - Tests: ny `tests/test_edge_image_ownership.py` med kontrakttest plus adfærdstest af den faktiske shell-blok mod et midlertidigt rodtræ, kun som root. Den gamle kode fejler testene. Fuld suite: 1.791 bestået (3 kendte root-sandbox-fejl).
+  - Runtime-delen (baseline-trinnet `code_ownership`) ligger i PR #332.
+  - Ikke testet: fuldt image-build og first-boot på hardware.
+- **Edge2 INA219 (live, LAB):**
+  - Årsag: Edge2's image (2026-10-01) var fra før `boot_overlays: [i2c0]` (2026-11-04), og Edge2 havde ingen `power_monitor`-konfiguration i Headend.
+  - Peter tilføjede `overlays=i2c0` (backup `/boot/orangepiEnv.txt.pre-ina219-20261226`) og genstartede. `/dev/i2c-0` findes nu på `2510000.twi`, samme controller som Edge1.
+  - Edge1's `diagnostics.power_monitor` er kopieret uændret til Edge2 via `PUT /api/admin/devices/TL-043EB9E72EFD/config`.
+  - Resultat: `power_monitor_status: ok`, 12,30 V, 0,32 A, 3,95 W, scope camera.
+- **Fund:**
+  1. Agenten genopbygger ikke `DiagnosticsCollector` ved konfigurationsændring (kræver genstart af `timelapse-edge`).
+  2. Eksisterende Orange Pi 4 Pro-enheder fra før 2026-11-04 mangler `overlays=i2c0`. Der er ingen runtime-mekanisme til at tilføje den.
+
 ### Handover 2026-11-11 14:58 — Codex: PR #325 merged og reboot-/SIEM-rettelse deployet på Headend uden OS-reboot
 
 - **Merge/CI:** PR #325 blev merged som `8a52f03b2c928dc52e0c8832e576da6db04a92e4` efter grøn Python Syntax Check og Web UI Build Check. Lokal gate: 29/29 SIEM-, maintenance- og architecture-ratchet-tests; Codex Security scan `70c2c347-ec89-41d7-888e-2bb6d6826801` completed med fuld scoped coverage og 0 fund.

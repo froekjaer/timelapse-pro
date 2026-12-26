@@ -24,6 +24,15 @@ i sektionen) og er ikke længere et åbent spor. Base/head-SHA'er er hentet fris
 2026-09-13T10:58Z; #214's SHA er opdateret efter rebase 2026-09-13T~15:10Z. SHA'er ældes med
 tiden — se PR'en for den aktuelt gældende SHA, ikke kun tallet her.
 
+### `claude/fix-image-code-ownership-20261226` — image injector: root-owned code/config (PR follow-up to #332)
+
+- **Mandate/session:** Peter, 2026-12-26 ("ja tak"), separate branch and PR; no merge or image release without approval.
+- **Scope:** `inject_edge_image.py` ownership block only: `/opt/timelapse` and `/etc/timelapse` → root:root, strip g+w/o+w (no symlink following); `/data`, `/run/timelapse`, `/home/timelapse` unchanged (1001). New `tests/test_edge_image_ownership.py`.
+- **Base:** `main@6bc476c`.
+- **Overlap:** Complements PR #332 (`code_ownership` baseline step for existing devices). No other open track touches the ownership block.
+- **Evidence:** contract + root-only behavioural test of the real shell block; old code fails; full suite 1,791 passed / 3 known root-sandbox failures. Not yet: real image build + first boot.
+- **Disposition:** Review candidate; not merged.
+
 ### `codex/headend-reboot-alert-integrity` — én planlagt reboot og sandfærdige SIEM-notifikationer
 
 - **Mandat/session:** Codex, 2026-11-11, efter Peters konkrete reboot-relaterede CRITICAL/WARNING-alarmer og tidligere krav om alarmfri, annonceret Headend-reboot.

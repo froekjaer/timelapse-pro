@@ -963,9 +963,22 @@ fi
 
 # ── Rettigheder ───────────────────────────────────────────────────────────────
 echo "[inject] Sætter rettigheder..."
-chown -R 1001:1001 \
+# Code and configuration used by root: every Edge unit runs as root, and the
+# servicetekniker sudo rule executes /opt/timelapse/venv/bin/python3 with
+# /opt/timelapse/edge/tools/bootstrap_cli.py as root.  If `timelapse` (1001)
+# owned these trees it could change code root executes and read the 0600
+# device key/bootstrap secrets in /etc/timelapse (Edge2 finding 2026-12-26).
+# chown -R does not follow symlinks inside the tree (-P is the default);
+# readers such as AuthorizedKeysCommand (nobody) use the "other" read bits,
+# which are left unchanged.  Only group/other write bits are removed.
+chown -R root:root \
     /mnt/root/opt/timelapse \
     /mnt/root/etc/timelapse \
+    2>/dev/null || true
+find /mnt/root/opt/timelapse /mnt/root/etc/timelapse -xdev ! -type l -perm /022 \
+    -exec chmod go-w {} + 2>/dev/null || true
+# Data, runtime and the account's home stay with the service account.
+chown -R 1001:1001 \
     /mnt/root/data \
     /mnt/root/run/timelapse \
     /mnt/root/home/timelapse \
