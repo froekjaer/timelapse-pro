@@ -9,6 +9,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from edge.utils import manual_clock as clock
 
 TARGET = 1798243200.0
+_LOCK_DIR = None
+_OLD_LOCK_ENV = None
+
+
+def setUpModule():
+    # The shared cross-process time lock defaults to /run (root-only); use a
+    # private temporary lock so these command-model tests stay isolated.
+    global _LOCK_DIR, _OLD_LOCK_ENV
+    import os
+    import tempfile
+    _LOCK_DIR = tempfile.mkdtemp(prefix="tl-manual-clock-")
+    _OLD_LOCK_ENV = os.environ.get(clock.TIME_LOCK_ENV)
+    os.environ[clock.TIME_LOCK_ENV] = os.path.join(_LOCK_DIR, "timelapse-time.lock")
+
+
+def tearDownModule():
+    import os
+    import shutil
+    if _OLD_LOCK_ENV is None:
+        os.environ.pop(clock.TIME_LOCK_ENV, None)
+    else:
+        os.environ[clock.TIME_LOCK_ENV] = _OLD_LOCK_ENV
+    shutil.rmtree(_LOCK_DIR, ignore_errors=True)
 CHRONY, TIMESYNCD = clock._TIME_UNITS
 
 
