@@ -95,13 +95,31 @@ def _unit_state(unit: str) -> tuple[str, str]:
     return load, active
 
 
+_TIMEDATE = ("org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+             "org.freedesktop.timedate1")
+
+
 def _ntp_active() -> bool:
     # NTP is active/enabled at runtime, whereas NTPSynchronized describes
     # whether the clock has actually acquired synchronization.
-    value = _command("timedatectl", "show", "--property=NTP", "--value")
-    if value not in ("yes", "no"):
+    #
+    # Read the single D-Bus property.  ``timedatectl show`` fetches *all*
+    # timedate1 properties, including the RTC time; on Edge boards whose RTC
+    # read fails (Edge2, 2026-12-26: "Failed to read RTC: Invalid argument")
+    # it exits 1 even for --property=NTP, which made every correction fail.
+    value = _command("busctl", "get-property", *_TIMEDATE, "NTP")
+    if value not in ("b true", "b false"):
         raise RuntimeError("Unable to establish automatic time state")
-    return value == "yes"
+    return value == "b true"
+
+
+def _set_clock(epoch: float) -> None:
+    # Set the system clock directly (clock_settime via coreutils), as
+    # sync-time.sh does.  ``timedatectl set-time`` goes through timedated,
+    # which also touches the RTC and fails on boards with an unreadable RTC.
+    # The automatic-time guard above still applies: daemons are stopped and
+    # NTP verified inactive before this runs, and restored afterwards.
+    _command("date", "-u", "-s", f"@{epoch:.6f}")
 
 
 def set_manual_clock(epoch: float) -> tuple[bool, str]:
@@ -154,7 +172,7 @@ def _set_manual_clock_locked(epoch: float, value: str) -> tuple[bool, str]:
         if _ntp_active():
             raise RuntimeError("Automatic time remains active; manual clock change refused")
         clock_set_at = time.monotonic()
-        _command("timedatectl", "set-time", value)
+        _set_clock(epoch)
         if abs(time.time() - (epoch + time.monotonic() - clock_set_at)) > _READBACK_TOLERANCE_S:
             raise RuntimeError("Clock read-back does not match requested UTC")
     except Exception as exc:

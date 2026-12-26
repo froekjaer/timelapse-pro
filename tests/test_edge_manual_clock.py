@@ -33,6 +33,7 @@ def tearDownModule():
         os.environ[clock.TIME_LOCK_ENV] = _OLD_LOCK_ENV
     shutil.rmtree(_LOCK_DIR, ignore_errors=True)
 CHRONY, TIMESYNCD = clock._TIME_UNITS
+SET_CLOCK = ("date", "-u", "-s")
 
 
 class FakeSystem:
@@ -49,14 +50,24 @@ class FakeSystem:
         self.timeout_on = None
         self.bad_readback = False
         self.undo_on_start = False
+        # Edge2 2026-12-26: timedated cannot read the RTC, so every
+        # ``timedatectl show``/``set-time`` fails while D-Bus properties work.
+        self.rtc_broken = False
 
     def run(self, args, **kwargs):
         self.calls.append(tuple(args))
         result = lambda stdout="", stderr="", code=0: subprocess.CompletedProcess(args, code, stdout, stderr)
         if tuple(args[:2]) == self.fail_on or tuple(args[:3]) == self.fail_on:
             return result(stderr="operation denied", code=1)
+        ntp_on = self.unknown_ntp or "active" in self.states.values()
         if args[:2] == ["timedatectl", "show"]:
-            return result("yes" if self.unknown_ntp or "active" in self.states.values() else "no")
+            if self.rtc_broken:
+                return result(stderr="Failed to parse bus message: Invalid argument", code=1)
+            return result("yes" if ntp_on else "no")
+        if args[:2] == ["busctl", "get-property"]:
+            assert args[2:] == ["org.freedesktop.timedate1", "/org/freedesktop/timedate1",
+                                "org.freedesktop.timedate1", "NTP"], args
+            return result("b true" if ntp_on else "b false")
         if args[:2] == ["systemctl", "show"]:
             return result(f"LoadState={self.loads[args[2]]}\nActiveState={self.states[args[2]]}\n")
         if args[:2] == ["systemctl", "stop"]:
@@ -70,11 +81,18 @@ class FakeSystem:
                 self.now = TARGET - 3600
             return result()
         if args[:2] == ["timedatectl", "set-time"]:
-            if self.unknown_ntp or "active" in self.states.values():
+            if self.rtc_broken:
+                return result(stderr="Failed to set time: Failed to read RTC: Invalid argument", code=1)
+            if ntp_on:
                 return result(stderr="Automatic time synchronization is enabled", code=1)
             if not self.bad_readback:
                 self.now = TARGET
             return result()
+        if args[:3] == ["date", "-u", "-s"]:
+            assert args[3].startswith("@") and abs(float(args[3][1:]) - TARGET) < 1e-3, args
+            if not self.bad_readback:
+                self.now = TARGET
+            return result(stdout="set")
         raise AssertionError(f"Unexpected command: {args}")
 
     def execute(self):
@@ -84,8 +102,8 @@ class FakeSystem:
             return clock.set_manual_clock(TARGET)
 
     def mutations(self):
-        return [args[:3] if args[0] == "systemctl" else args[:2] for args in self.calls
-                if args[1] in ("stop", "start", "set-time")]
+        return [args[:3] if args[0] in ("systemctl", "date") else args[:2] for args in self.calls
+                if args[1] in ("stop", "start", "set-time") or args[:3] == ("date", "-u", "-s")]
 
 
 class TestManualClock(unittest.TestCase):
@@ -93,7 +111,7 @@ class TestManualClock(unittest.TestCase):
         fake = FakeSystem([CHRONY])
         self.assertTrue(fake.execute()[0])
         self.assertEqual(fake.mutations(), [
-            ("systemctl", "stop", CHRONY), ("timedatectl", "set-time"),
+            ("systemctl", "stop", CHRONY), SET_CLOCK,
             ("systemctl", "start", CHRONY)])
         self.assertEqual(fake.states[CHRONY], "active")
 
@@ -101,14 +119,14 @@ class TestManualClock(unittest.TestCase):
         fake = FakeSystem([TIMESYNCD])
         self.assertTrue(fake.execute()[0])
         self.assertEqual(fake.mutations(), [
-            ("systemctl", "stop", TIMESYNCD), ("timedatectl", "set-time"),
+            ("systemctl", "stop", TIMESYNCD), SET_CLOCK,
             ("systemctl", "start", TIMESYNCD)])
         self.assertEqual(fake.states[CHRONY], "inactive")
 
     def test_manual_mode_left_manual(self):
         fake = FakeSystem()
         self.assertTrue(fake.execute()[0])
-        self.assertEqual(fake.mutations(), [("timedatectl", "set-time")])
+        self.assertEqual(fake.mutations(), [SET_CLOCK])
 
     def test_missing_and_masked_optional_units(self):
         fake = FakeSystem()
@@ -121,18 +139,18 @@ class TestManualClock(unittest.TestCase):
         self.assertEqual(fake.states, {CHRONY: "active", TIMESYNCD: "active"})
         self.assertEqual(fake.mutations(), [
             ("systemctl", "stop", CHRONY), ("systemctl", "stop", TIMESYNCD),
-            ("timedatectl", "set-time"), ("systemctl", "start", TIMESYNCD),
+            SET_CLOCK, ("systemctl", "start", TIMESYNCD),
             ("systemctl", "start", CHRONY)])
 
     def test_unknown_auto_service_no_clock_mutation(self):
         fake = FakeSystem([CHRONY], unknown_ntp=True)
         self.assertFalse(fake.execute()[0])
-        self.assertNotIn(("timedatectl", "set-time"), fake.mutations())
+        self.assertNotIn(SET_CLOCK, fake.mutations())
         self.assertEqual(fake.states[CHRONY], "active")
 
     def test_set_time_failure_restores_original_service(self):
         fake = FakeSystem([CHRONY])
-        fake.fail_on = ("timedatectl", "set-time")
+        fake.fail_on = SET_CLOCK
         self.assertFalse(fake.execute()[0])
         self.assertEqual(fake.states[CHRONY], "active")
 
@@ -140,7 +158,7 @@ class TestManualClock(unittest.TestCase):
         fake = FakeSystem([CHRONY])
         fake.timeout_on = ("systemctl", "stop", CHRONY)
         self.assertFalse(fake.execute()[0])
-        self.assertNotIn(("timedatectl", "set-time"), fake.mutations())
+        self.assertNotIn(SET_CLOCK, fake.mutations())
         self.assertEqual(fake.states[CHRONY], "active")
 
     def test_restore_failure_not_success_and_other_daemon_restored(self):
@@ -169,6 +187,81 @@ class TestManualClock(unittest.TestCase):
         fake.states[TIMESYNCD] = "activating"
         self.assertFalse(fake.execute()[0])
         self.assertEqual(fake.mutations(), [])
+
+
+class TestBrokenRtcEdge2(unittest.TestCase):
+    """Regression for Edge2 2026-12-26: timedated cannot read the RTC.
+
+    ``timedatectl show --property=NTP --value`` exited 1 ("Failed to parse bus
+    message: Invalid argument") and ``timedatectl status`` reported "Failed to
+    read RTC", while ``busctl get-property ... NTP`` returned ``b true``.
+    """
+
+    def test_correction_succeeds_without_timedatectl(self):
+        fake = FakeSystem([CHRONY])
+        fake.rtc_broken = True
+        success, detail = fake.execute()
+        self.assertTrue(success, detail)
+        self.assertEqual(fake.mutations(), [
+            ("systemctl", "stop", CHRONY), SET_CLOCK, ("systemctl", "start", CHRONY)])
+        self.assertFalse([c for c in fake.calls if c[0] == "timedatectl"],
+                         "timedatectl must not be used: it fails on an unreadable RTC")
+        self.assertEqual(fake.states[CHRONY], "active")
+
+    def test_ntp_state_read_via_single_dbus_property(self):
+        fake = FakeSystem([CHRONY])
+        fake.rtc_broken = True
+        fake.execute()
+        reads = [c for c in fake.calls if c[:2] == ("busctl", "get-property")]
+        # before change, after stopping daemons, after restoration
+        self.assertEqual(len(reads), 3)
+
+    def test_unknown_dbus_answer_fails_closed_before_mutation(self):
+        fake = FakeSystem([CHRONY])
+        original = fake.run
+
+        def run(args, **kwargs):
+            if args[:2] == ["busctl", "get-property"]:
+                return subprocess.CompletedProcess(args, 0, "s \"maybe\"", "")
+            return original(args, **kwargs)
+        fake.run = run
+        success, detail = fake.execute()
+        self.assertFalse(success)
+        self.assertIn("automatic time state", detail)
+        self.assertEqual(fake.mutations(), [])
+
+    def test_busctl_failure_fails_closed_before_mutation(self):
+        fake = FakeSystem([CHRONY])
+        fake.fail_on = ("busctl", "get-property")
+        self.assertFalse(fake.execute()[0])
+        self.assertEqual(fake.mutations(), [])
+        self.assertEqual(fake.states[CHRONY], "active")
+
+    def test_automatic_time_still_active_refuses_date_set(self):
+        # Policy preserved: if NTP stays active after stopping known daemons
+        # (an unknown time service), the clock is never stepped by hand.
+        fake = FakeSystem([CHRONY], unknown_ntp=True)
+        fake.rtc_broken = True
+        self.assertFalse(fake.execute()[0])
+        self.assertNotIn(SET_CLOCK, fake.mutations())
+        self.assertEqual(fake.states[CHRONY], "active")
+
+    def test_set_clock_failure_restores_daemon_and_reports(self):
+        fake = FakeSystem([CHRONY])
+        fake.rtc_broken = True
+        fake.fail_on = SET_CLOCK
+        success, detail = fake.execute()
+        self.assertFalse(success)
+        self.assertIn("date -u", detail)
+        self.assertEqual(fake.states[CHRONY], "active")
+
+    def test_readback_still_enforced_with_date_setter(self):
+        fake = FakeSystem([CHRONY])
+        fake.rtc_broken = True
+        fake.bad_readback = True
+        success, detail = fake.execute()
+        self.assertFalse(success)
+        self.assertIn("read-back", detail)
 
 
 if __name__ == "__main__":

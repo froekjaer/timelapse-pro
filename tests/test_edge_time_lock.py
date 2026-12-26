@@ -215,7 +215,7 @@ class TestManualCorrectionHonoursTimer(LockEnv):
             holder.wait(timeout=10)
         self.assertFalse(success)
         self.assertIn("prøv igen", detail)
-        self.assertEqual(fake.calls, [], "no systemctl/timedatectl call may happen while locked out")
+        self.assertEqual(fake.calls, [], "no systemctl/busctl/date call may happen while locked out")
         self.assertEqual(fake.states[CHRONY], "active")
 
     def test_lock_held_across_whole_stop_set_restore_sequence(self):
@@ -224,8 +224,8 @@ class TestManualCorrectionHonoursTimer(LockEnv):
         original_run = fake.run
 
         def run(args, **kwargs):
-            if args[:2] in (["systemctl", "stop"], ["timedatectl", "set-time"],
-                            ["systemctl", "start"]):
+            if args[:2] in (["systemctl", "stop"], ["systemctl", "start"]) or \
+                    args[:3] == ["date", "-u", "-s"]:
                 observed.append((tuple(args[:2]), _lock_is_held(self.lock)))
             return original_run(args, **kwargs)
 
@@ -236,7 +236,7 @@ class TestManualCorrectionHonoursTimer(LockEnv):
 
     def test_lock_released_after_failed_correction_so_sync_can_recover(self):
         fake = FakeSystem([CHRONY])
-        fake.fail_on = ("timedatectl", "set-time")
+        fake.fail_on = ("date", "-u", "-s")
         self.assertFalse(fake.execute()[0])
         self.assertEqual(fake.states[CHRONY], "active")
         self.assertFalse(_lock_is_held(self.lock))
