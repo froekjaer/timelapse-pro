@@ -2815,6 +2815,9 @@ class EdgeAgent:
             "edge/scripts/timelapse-wifi-ap.sh",
             "edge/scripts/gen-bt-cert.sh",
             "edge/scripts/sync-time.sh",
+            # Imported by the root TOTP service; must be root-owned and a
+            # change to it alone must still restart that service.
+            "edge/utils/manual_clock.py",
             "edge/scripts/watchdog.sh",
             "edge/scripts/timelapse_edge_maintenance.sh",
             "edge/scripts/timelapse_system_baseline.py",
