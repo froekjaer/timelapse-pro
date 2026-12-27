@@ -1,0 +1,157 @@
+#!/bin/zsh
+# Mount the TimeLapse Pro NAS shares at boot, independently of any user login.
+#
+# Run by the LaunchDaemon dk.froekjaer.timelapse-mount-nas (root, RunAtLoad +
+# StartInterval) — same retry pattern as timelapse-mount-data.  Idempotent:
+# a share that is already correctly mounted is left alone.
+#
+# Safety rules (why this script exists — see HANDOVER 2026-12-27):
+#   * Never mount over a mountpoint that contains files.  Files there were
+#     written to the system disk while the share was missing; mounting would
+#     hide them.  Refuse loudly instead.
+#   * Never silently accept the share mounted at another path ("…-1").
+#   * The password lives only in a root-owned 0600 file and is redacted from
+#     all output.  It is passed to mount_smbfs in the URL (macOS offers no
+#     non-interactive alternative for a daemon); that briefly exposes it in the
+#     process list to local users — accepted residual risk on a single-user
+#     headend, documented in INSTALLATION_NAS_MOUNT_v1.md.
+#
+# Config: /etc/timelapse/nas-mounts.env (root:wheel 0600), see
+# deploy/macos/nas-mounts.env.example.
+set -uo pipefail
+setopt extended_glob
+zmodload zsh/stat
+
+LOG_PREFIX="[timelapse-mount-nas]"
+CONFIG_FILE="${TIMELAPSE_NAS_CONFIG:-/etc/timelapse/nas-mounts.env}"
+MOUNT_BIN="${TIMELAPSE_NAS_MOUNT_BIN:-/sbin/mount}"
+MOUNT_SMBFS_BIN="${TIMELAPSE_NAS_MOUNT_SMBFS_BIN:-/sbin/mount_smbfs}"
+SUDO_BIN="${TIMELAPSE_NAS_SUDO_BIN:-/usr/bin/sudo}"
+REQUIRED_OWNER_UID="${TIMELAPSE_NAS_REQUIRED_OWNER_UID:-0}"   # tests may override; production = root
+VOLUMES_ROOT="${TIMELAPSE_NAS_VOLUMES_ROOT:-/Volumes}"         # tests may override
+
+log() { print -r -- "$(date '+%Y-%m-%dT%H:%M:%S%z') $LOG_PREFIX $*"; }
+
+secure_file() {
+  # $1 path, $2 label — must be a regular file owned by root with no group/other access.
+  local f="$1" label="$2"
+  if [[ ! -f "$f" ]]; then log "ERROR: $label mangler: $f"; return 1; fi
+  local -a st; zstat -A st -o +mode "$f"; local mode="${st[1]}"
+  local uid; uid="$(zstat +uid "$f")"
+  if [[ "$uid" != "$REQUIRED_OWNER_UID" || $(( 8#${mode[-3,-1]} & 8#077 )) -ne 0 ]]; then
+    log "ERROR: $label skal være ejet af root med mode 600 (er uid=$uid mode=${mode[-3,-1]}): $f"
+    return 1
+  fi
+}
+
+urlencode() {
+  local s="$1" out="" c i
+  for (( i = 1; i <= ${#s}; i++ )); do
+    c="${s[i]}"
+    if [[ "$c" == [A-Za-z0-9._~-] ]]; then out+="$c"; else out+=$(printf '%%%02X' "'$c"); fi
+  done
+  print -r -- "$out"
+}
+
+# --- configuration -----------------------------------------------------------
+secure_file "$CONFIG_FILE" "NAS-konfiguration" || exit 1
+TIMELAPSE_NAS_SERVER="" TIMELAPSE_NAS_USER="" TIMELAPSE_NAS_MOUNT_USER="" TIMELAPSE_NAS_SHARES=""
+TIMELAPSE_NAS_PASSWORD_FILE="/etc/timelapse/nas-mounts.password"
+source "$CONFIG_FILE"
+
+for var in TIMELAPSE_NAS_SERVER TIMELAPSE_NAS_USER TIMELAPSE_NAS_MOUNT_USER TIMELAPSE_NAS_SHARES; do
+  if [[ -z "${(P)var}" ]]; then log "ERROR: $var er ikke sat i $CONFIG_FILE"; exit 1; fi
+done
+if [[ "$TIMELAPSE_NAS_SERVER" != [A-Za-z0-9._-]## || "$TIMELAPSE_NAS_USER" != [A-Za-z0-9._-]## \
+      || "$TIMELAPSE_NAS_MOUNT_USER" != [a-z_][a-z0-9_-]# ]]; then
+  log "ERROR: ugyldige tegn i server/bruger/mount-bruger"; exit 1
+fi
+secure_file "$TIMELAPSE_NAS_PASSWORD_FILE" "NAS-password" || exit 1
+NAS_PASSWORD="$(<"$TIMELAPSE_NAS_PASSWORD_FILE")"
+NAS_PASSWORD="${NAS_PASSWORD%%$'\n'*}"
+if [[ -z "$NAS_PASSWORD" ]]; then log "ERROR: NAS-password-filen er tom"; exit 1; fi
+PASSWORD_ENC="$(urlencode "$NAS_PASSWORD")"
+USER_ENC="$(urlencode "$TIMELAPSE_NAS_USER")"
+
+redact() {
+  local text="$1"
+  text="${text//$NAS_PASSWORD/****}"
+  print -r -- "${text//$PASSWORD_ENC/****}"
+}
+
+# mount_entry <mountpoint> → prints "source fstype" for that mountpoint, if any.
+mount_entry() {
+  "$MOUNT_BIN" | awk -v mp="$1" '
+    { idx = index($0, " on " mp " (") }
+    idx > 0 { src = substr($0, 1, idx - 1); rest = substr($0, idx + length(" on " mp " (")); split(rest, a, /[,)]/); print src, a[1]; exit }'
+}
+
+# share_elsewhere <share> <expected mountpoint> → prints other mountpoint(s) of the share.
+share_elsewhere() {
+  "$MOUNT_BIN" | awk -v share="$1" -v mp="$2" '
+    BEGIN { s = tolower("/" share) }
+    / on .* \(smbfs/ {
+      src = tolower(substr($0, 1, index($0, " on ") - 1))
+      if (substr(src, length(src) - length(s) + 1) == s) {
+        m = substr($0, index($0, " on ") + 4); sub(/ \(smbfs.*/, "", m)
+        if (m != mp) print m
+      }
+    }'
+}
+
+# --- per share ---------------------------------------------------------------
+rc=0
+for spec in ${=TIMELAPSE_NAS_SHARES}; do
+  share="${spec%%=*}"; mp="${spec#*=}"
+  if [[ "$spec" != *=* || "$share" != [A-Za-z0-9._-]## || "$mp" != ${VOLUMES_ROOT}/[A-Za-z0-9._-]## ]]; then
+    log "ERROR: ugyldig share-angivelse '$spec' (forventet NAVN=${VOLUMES_ROOT}/NAVN)"; rc=1; continue
+  fi
+
+  entry="$(mount_entry "$mp")"
+  if [[ -n "$entry" ]]; then
+    src="${entry% *}"; fstype="${entry##* }"
+    if [[ "$fstype" == smbfs && "${(L)src}" == *"/${(L)share}" ]]; then
+      log "OK: $share er mountet på $mp"
+    else
+      log "ERROR: $mp er optaget af et andet mount ($src, $fstype) — rører det ikke"; rc=1
+    fi
+    continue
+  fi
+
+  other="$(share_elsewhere "$share" "$mp")"
+  if [[ -n "$other" ]]; then
+    log "ERROR: $share er mountet på ${other//$'\n'/, } i stedet for $mp (typisk en efterladt mappe → '-1'). Unmount det og fjern en tom $mp; se runbook."
+    rc=1; continue
+  fi
+
+  if [[ -e "$mp" && ! -d "$mp" ]]; then
+    log "ERROR: $mp findes men er ikke en mappe — rører det ikke"; rc=1; continue
+  fi
+  if [[ -d "$mp" ]]; then
+    local_entries=("$mp"/*(DN))
+    if (( ${#local_entries} > 0 )); then
+      log "ERROR: $mp er ikke mountet men indeholder ${#local_entries} filer/mapper på systemdisken. Mounter IKKE ovenpå (ville skjule dem). Undersøg og flyt dem manuelt."
+      rc=1; continue
+    fi
+  else
+    mkdir "$mp" || { log "ERROR: kunne ikke oprette $mp"; rc=1; continue; }
+  fi
+  chown "$TIMELAPSE_NAS_MOUNT_USER" "$mp" && chmod 700 "$mp" \
+    || { log "ERROR: kunne ikke sætte ejer/rettigheder på $mp"; rc=1; continue; }
+
+  log "mounter //$TIMELAPSE_NAS_USER@$TIMELAPSE_NAS_SERVER/$share → $mp (som $TIMELAPSE_NAS_MOUNT_USER)"
+  out="$("$SUDO_BIN" -n -u "$TIMELAPSE_NAS_MOUNT_USER" "$MOUNT_SMBFS_BIN" -N -o soft \
+          "//${USER_ENC}:${PASSWORD_ENC}@${TIMELAPSE_NAS_SERVER}/${share}" "$mp" 2>&1)"
+  mount_rc=$?
+  [[ -n "$out" ]] && log "$(redact "$out")"
+  entry="$(mount_entry "$mp")"
+  if (( mount_rc == 0 )) && [[ "${entry##* }" == smbfs ]]; then
+    log "OK: $share mountet på $mp"
+  else
+    log "ERROR: mount af $share fejlede (exit $mount_rc) — prøver igen ved næste interval"
+    rc=1
+  fi
+done
+
+unset NAS_PASSWORD PASSWORD_ENC
+exit $rc

@@ -29,6 +29,16 @@
 
 ## Log
 
+### Handover 2026-12-27 — fra Claude til Peter/næste session: NAS-mount ved boot + fail-closed storage/backup
+
+- **Mandat:** Peter bad (2026-12-27) om at NAS-sharene `timelapsePRO-DATA` og `TimelapsePRO-backup` (LHF-NAS) mountes korrekt efter reboot, nu — uafhængigt af den planlagte udvidelse fra 119 GiB til flere TB.
+- **Live-evidens (Peters terminal):** Mounts kom kun fra login items + automatisk login som `peter`; ingen autofs. Kl. 03:06 blev en tom `/Volumes/TimelapsePRO-backup` (`d--x--x--x peter:wheel`) oprettet på systemdisken, og sharet endte på `…-1`. Systemdisk 96 % (9,2 GiB fri). Peter fjernede den tomme mappe og remountede; begge shares står nu korrekt.
+- **Hvad er gjort (branch `claude/nas-mount-at-boot-20261227`, fra `main` 6bc476c):** root-LaunchDaemon `dk.froekjaer.timelapse-mount-nas` + `deploy/macos/timelapse-mount-nas` (samme mønster som `timelapse-mount-data`, PR #194); `storage_registry.mount_problem()` + `resolve_storage(require_mounted=…)` + `require_existing_dir()`; Headend-backup fail-closed (ingen `/tmp`-fallback). Runbook: `Dokumentation/INSTALLATION_NAS_MOUNT_v1.md`.
+- **Verifikation:** 19 nye tests (stub-baserede adfærdstests af mount-scriptet inkl. password-redaction, "-1", ikke-tom mappe, 600-krav; storage-guard; backup-kontrakt). Mutationstest: fjernet beskyttelse → præcis de forventede tests fejler. Fuld suite: 1807 passed; de 3 `test_bootstrap_cli_permission_fallback`-fejl findes også på ren `main` (testmiljø kører som root). `main.py` = 17550 linjer = ratchet-loft (ikke hævet).
+- **Governance:** OP-001-cache STALE på Mac'en; `--refresh` gav UNKNOWN (canonical utilgængelig, HTTP 403) — cachen (sidst VERIFIED 2026-11-10) brugt offline; synligt registreret her. Arbejdskopien på Mac'en (branch `codex/edge2-focus-retest-20261014` med ucommittet arbejde) er ikke rørt.
+- **Hvad mangler / næste skridt:** Review + merge; Peter installerer efter runbook §3–5 og fjerner login items; observer én reboot uden login (mount før login). Capability er ikke færdig før runtime-sundhed efter reboot er observeret.
+- **Risici / opfølgning (ikke i scope):** Edge-backup-upload har stadig `/tmp`- og `/home/peter/backup`-fallback (main.py ~14822/~14870); 597 Headend-backup-tarballs (~133 GB) uden retention (`backup.sh` matcher andet filnavn); data og backup på samme NAS; automatisk login udelukker FileVault; password kortvarigt synligt i `ps` (accepteret restrisiko); least-privilege/separat backup-konto på NAS.
+
 ### Handover 2026-11-11 14:58 — Codex: PR #325 merged og reboot-/SIEM-rettelse deployet på Headend uden OS-reboot
 
 - **Merge/CI:** PR #325 blev merged som `8a52f03b2c928dc52e0c8832e576da6db04a92e4` efter grøn Python Syntax Check og Web UI Build Check. Lokal gate: 29/29 SIEM-, maintenance- og architecture-ratchet-tests; Codex Security scan `70c2c347-ec89-41d7-888e-2bb6d6826801` completed med fuld scoped coverage og 0 fund.

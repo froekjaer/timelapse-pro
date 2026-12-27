@@ -12908,7 +12908,8 @@ def _run_backup_archive(reason: str = "manual", extra_paths: list[str] | None = 
         import datetime, os, json
         date = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         nas_path = _get_nas_path()
-        base_dir = nas_path if (nas_path and os.path.isdir(nas_path)) else "/tmp"
+        from storage_registry import require_existing_dir  # fail closed: never fall back to /tmp on the system disk
+        base_dir = require_existing_dir(nas_path, "Backup-mål (backup_nas_path)")
         backup_dir = f"{base_dir}/timelapse-backup-headend-{date}"
         os.makedirs(f"{backup_dir}/database", exist_ok=True)
         os.makedirs(f"{backup_dir}/configs", exist_ok=True)
@@ -13059,7 +13060,7 @@ def _get_nas_path():
         db = SessionLocal()
         result = db.execute(text("SELECT value FROM settings WHERE key='backup_nas_path'")).fetchone()
         from storage_registry import BACKUPS, resolve_storage
-        return str(resolve_storage(db, BACKUPS, result[0] if result else None, writable=True))
+        return str(resolve_storage(db, BACKUPS, result[0] if result else None, writable=True, require_mounted=True))
     except Exception as exc:
         log.exception("Kunne ikke læse backup_nas_path: %s", exc)
         return None
