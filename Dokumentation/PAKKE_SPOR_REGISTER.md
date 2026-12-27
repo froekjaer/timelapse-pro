@@ -24,6 +24,19 @@ i sektionen) og er ikke længere et åbent spor. Base/head-SHA'er er hentet fris
 2026-09-13T10:58Z; #214's SHA er opdateret efter rebase 2026-09-13T~15:10Z. SHA'er ældes med
 tiden — se PR'en for den aktuelt gældende SHA, ikke kun tallet her.
 
+### `claude/nas-mount-at-boot-20261227` — NAS-shares mountes ved boot uden login; storage/backup fail-closed
+
+- **Mandat/session:** Claude, 2026-12-27, Peters forespørgsel om automount efter reboot.
+- **Formål/scope:** Root-LaunchDaemon der mounter LHF-NAS-sharene ved boot; storage-registry afviser stier på umountede volumes; Headend-backup skriver aldrig til `/tmp`/systemdisk.
+- **Berørte domæner/kontrakter:** `deploy/macos/timelapse-mount-nas`, `deploy/launchd/macos/dk.froekjaer.timelapse-mount-nas.plist`, `headend/storage_registry.py` (`resolve_storage`, `binding_status`), `headend/main.py` (`_get_nas_path`, `_run_backup_archive`). Availability- og data-integritets-trust-boundary (hvor data lander).
+- **Base/head:** `main` 6bc476c → se PR.
+- **Overlap/restdisposition:** Genbruger mønster fra merged #194 (`timelapse-mount-data`) og eksisterende `storage_registry`. Ingen åben PR rører NAS-mount. #334/#328/#327 rører Edge-dataloss, ikke Headend storage. Ingen rest at reconcile.
+- **Review/evidens:** 19 nye tests + mutationstest; fuld suite uden nye fejl; ratchet overholdt.
+- **Disposition:** Åben PR, afventer review/merge og Peters installation.
+- **Næste handling:** Installation efter `INSTALLATION_NAS_MOUNT_v1.md`, fjern login items, observer reboot uden login.
+- **Blokeringsansvarlig:** Peter (review, installation, reboot-observation).
+- **Opfølgning:** Efter første reboot med daemonen.
+
 ### `codex/headend-reboot-alert-integrity` — én planlagt reboot og sandfærdige SIEM-notifikationer
 
 - **Mandat/session:** Codex, 2026-11-11, efter Peters konkrete reboot-relaterede CRITICAL/WARNING-alarmer og tidligere krav om alarmfri, annonceret Headend-reboot.

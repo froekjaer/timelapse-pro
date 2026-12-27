@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dk.froekjaer.timelapse-mount-nas</string>
+  <key>UserName</key>
+  <string>root</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>/usr/local/sbin/timelapse-mount-nas</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TIMELAPSE_NAS_CONFIG</key>
+    <string>/etc/timelapse/nas-mounts.env</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Library/Logs/TimeLapsePro/timelapse-mount-nas.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Library/Logs/TimeLapsePro/timelapse-mount-nas.log</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- One-shot per run; retry every 60 s so a NAS that comes up late, or a
+       share that drops after a network outage, is remounted without login. -->
+  <key>StartInterval</key>
+  <integer>60</integer>
+</dict>
+</plist>
